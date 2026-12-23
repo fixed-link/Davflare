@@ -6,6 +6,18 @@ export type SortField = "name" | "size" | "date";
 export type SortOrder = "asc" | "desc";
 export type FileTypeFilter = "all" | "image" | "video" | "doc" | "other";
 export type ThemeModePreference = "system" | "light" | "dark";
+export type UploadConflictPolicy = "overwrite" | "rename" | "skip";
+
+export const UPLOAD_CONFLICT_STORAGE_KEY = "flaredrive.uploadConflict";
+export const DEFAULT_UPLOAD_CONFLICT_POLICY: UploadConflictPolicy = "overwrite";
+
+export function normalizeUploadConflictPolicy(
+  value: unknown
+): UploadConflictPolicy {
+  return value === "overwrite" || value === "rename" || value === "skip"
+    ? value
+    : DEFAULT_UPLOAD_CONFLICT_POLICY;
+}
 
 export interface SortPref {
   field: SortField;

@@ -2,6 +2,7 @@ import { dictionary, setLang } from "../strings";
 import {
   basename,
   encodeKey,
+  filterSkippedUploadFiles,
   formatEta,
   formatRelativeDateTime,
   humanReadableSize,
@@ -133,6 +134,40 @@ describe("utils / uniquifyUploadFiles", () => {
     const out = uniquifyUploadFiles([f, g], taken);
     expect(out[0].webkitRelativePath).toBe("photos (2)/inner.txt");
     expect(out[1].webkitRelativePath).toBe("photos (2)/second.txt");
+  });
+});
+
+describe("utils / filterSkippedUploadFiles", () => {
+  test("跳过已存在与同批次重复的普通文件", () => {
+    const a = new File(["1"], "a.txt");
+    const b1 = new File(["2"], "b.txt");
+    const b2 = new File(["3"], "b.txt");
+    const out = filterSkippedUploadFiles([a, b1, b2], ["a.txt"]);
+    expect(out.files).toEqual([b1]);
+    expect(out.skipped).toBe(2);
+  });
+
+  test("文件夹上传按子路径跳过同名文件并阻断被普通文件占用的前缀", () => {
+    const existing = new File(["1"], "a.jpg");
+    Object.defineProperty(existing, "webkitRelativePath", { value: "photos/a.jpg" });
+    const fresh = new File(["2"], "b.jpg");
+    Object.defineProperty(fresh, "webkitRelativePath", { value: "photos/b.jpg" });
+    const dupInBatch = new File(["3"], "b.jpg");
+    Object.defineProperty(dupInBatch, "webkitRelativePath", { value: "photos/b.jpg" });
+    const underFile = new File(["4"], "c.txt");
+    Object.defineProperty(underFile, "webkitRelativePath", { value: "readme.md/c.txt" });
+    const flatCollideFolder = new File(["5"], "photos");
+
+    const out = filterSkippedUploadFiles(
+      [existing, fresh, dupInBatch, underFile, flatCollideFolder],
+      ["photos", "readme.md"],
+      {
+        existingPaths: ["photos/a.jpg"],
+        blockedFilePrefixes: ["readme.md"],
+      }
+    );
+    expect(out.files).toEqual([fresh]);
+    expect(out.skipped).toBe(4);
   });
 });
 

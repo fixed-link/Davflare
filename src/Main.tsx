@@ -39,7 +39,18 @@ import WebDavPanel from "./WebDavPanel";
 import { useClipboard } from "./app/clipboard";
 import { NotifyFn } from "./app/notify";
 import { Route } from "./app/route";
-import { ThemeModePreference, Density, FileTypeFilter, SortPref, usePersistedState, ViewMode } from "./app/prefs";
+import {
+  DEFAULT_UPLOAD_CONFLICT_POLICY,
+  Density,
+  FileTypeFilter,
+  SortPref,
+  ThemeModePreference,
+  UPLOAD_CONFLICT_STORAGE_KEY,
+  UploadConflictPolicy,
+  ViewMode,
+  normalizeUploadConflictPolicy,
+  usePersistedState,
+} from "./app/prefs";
 import { useFolderShortcuts, normalizeFolderPath } from "./app/shortcuts";
 import { Z_INDEX, warmShadow } from "./app/theme";
 import { pushRecent, RecentEntry, useRecent } from "./app/recent";
@@ -154,6 +165,12 @@ function Main({
     "flaredrive.density",
     "standard"
   );
+  const [rawUploadConflict, setUploadConflict] =
+    usePersistedState<UploadConflictPolicy>(
+      UPLOAD_CONFLICT_STORAGE_KEY,
+      DEFAULT_UPLOAD_CONFLICT_POLICY
+    );
+  const uploadConflict = normalizeUploadConflictPolicy(rawUploadConflict);
   const [pendingOpen, setPendingOpen] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -215,6 +232,7 @@ function Main({
   const {
     files,
     listingPending,
+    cwdListingReady,
     isGlobalSearch,
     loadListing,
     searchHasMore,
@@ -231,9 +249,12 @@ function Main({
     onListingChanged,
   });
 
-  const { transferQueue, takenForCwd, enqueueToDir } = useUploadInputs({
+  const { transferQueue, enqueueToDir } = useUploadInputs({
     cwd,
     files,
+    cwdReady: cwdListingReady,
+    conflictPolicy: uploadConflict,
+    onNotify,
   });
 
   useEffect(() => {
@@ -393,8 +414,8 @@ function Main({
   }, [previewFile, visibleFiles]);
 
   const enqueueToCwd = useCallback(
-    (incoming: File[]) => enqueueToDir(incoming, cwd, takenForCwd),
-    [cwd, enqueueToDir, takenForCwd]
+    (incoming: File[]) => enqueueToDir(incoming, cwd),
+    [cwd, enqueueToDir]
   );
 
   useKeyboardShortcuts({
@@ -771,6 +792,8 @@ function Main({
             <SettingsView
               themeMode={themeMode}
               onThemeModeChange={onThemeModeChange}
+              uploadConflict={uploadConflict}
+              onUploadConflictChange={setUploadConflict}
               onNotify={onNotify}
               onOpenSetup={() => navigate({ kind: "setup" })}
               onOpenMcp={() => navigate({ kind: "mcp" })}
@@ -896,6 +919,7 @@ function Main({
         setOpen={setShowTextPadDrawer}
         cwd={cwd}
         onUpload={loadListing}
+        onEnqueue={enqueueToCwd}
       />
 
       <PasteDialog

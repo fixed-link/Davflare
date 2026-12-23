@@ -16,12 +16,14 @@ interface TextPadDrawerProps {
   setOpen: (open: boolean) => void;
   cwd: string;
   onUpload: () => void;
+  onEnqueue?: (files: File[]) => void | number | Promise<number>;
 }
 
 const TextPadDrawer: React.FC<TextPadDrawerProps> = ({
   open,
   setOpen,
   cwd,
+  onEnqueue,
 }) => {
   const [noteText, setNoteText] = useState("");
   const [noteName, setNoteName] = useState("note.txt");
@@ -44,7 +46,15 @@ const TextPadDrawer: React.FC<TextPadDrawerProps> = ({
     // on the server yet, and unmounting the grid mid-click blanked the page.
     // Main reloads when the upload queue drains.
     savingRef.current = true;
-    uploadEnqueue({ file, basedir: cwd });
+    if (onEnqueue) {
+      const enqueued = onEnqueue([file]);
+      if (enqueued === 0) {
+        savingRef.current = false;
+        return;
+      }
+    } else {
+      uploadEnqueue({ file, basedir: cwd });
+    }
     setNoteText("");
     setNoteName("note.txt");
     setOpen(false);

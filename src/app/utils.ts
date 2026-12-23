@@ -167,6 +167,53 @@ export function uniquifyUploadFiles(files: File[], taken: Iterable<string>): Fil
   });
 }
 
+/** Filter out dropped/picked files that collide with existing names or paths. */
+export function filterSkippedUploadFiles(
+  files: File[],
+  takenTop: Iterable<string>,
+  options?: {
+    existingPaths?: Iterable<string>;
+    blockedFilePrefixes?: Iterable<string>;
+  }
+): { files: File[]; skipped: number } {
+  const usedTop = new Set(takenTop);
+  const usedPaths = new Set(options?.existingPaths);
+  const blockedPrefixes = new Set(options?.blockedFilePrefixes);
+  const kept: File[] = [];
+  let skipped = 0;
+
+  for (const file of files) {
+    const rel = file.webkitRelativePath || "";
+    const parts = rel.split("/").filter(Boolean);
+    if (parts.length > 1) {
+      const normalizedRel = parts.join("/");
+      let blocked = usedPaths.has(normalizedRel);
+      for (let i = 1; !blocked && i < parts.length; i++) {
+        if (blockedPrefixes.has(parts.slice(0, i).join("/"))) {
+          blocked = true;
+        }
+      }
+      if (blocked) {
+        skipped += 1;
+      } else {
+        usedPaths.add(normalizedRel);
+        usedTop.add(parts[0]);
+        kept.push(file);
+      }
+      continue;
+    }
+    if (usedTop.has(file.name)) {
+      skipped += 1;
+      continue;
+    }
+    usedTop.add(file.name);
+    blockedPrefixes.add(file.name);
+    kept.push(file);
+  }
+
+  return { files: kept, skipped };
+}
+
 // 统一从 catch 的 unknown 里提取可展示的文案：Error 取 message，
 // Response-like 取状态码，其余兜底固定提示。
 export function errorMessage(error: unknown): string {

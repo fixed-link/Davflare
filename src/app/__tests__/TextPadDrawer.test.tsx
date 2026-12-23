@@ -47,4 +47,31 @@ describe("TextPadDrawer", () => {
     expect(basedir).toBe("docs/");
     expect(setOpen).toHaveBeenCalledWith(false);
   });
+
+  test("传入 onEnqueue 时遵循冲突策略：跳过（返回 0）保留内容不关抽屉，入队成功则清空关闭", () => {
+    const setOpen = vi.fn();
+    const onEnqueue = vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(1);
+    render(
+      <TextPadDrawer
+        open
+        setOpen={setOpen}
+        cwd="docs/"
+        onUpload={vi.fn()}
+        onEnqueue={onEnqueue}
+      />
+    );
+
+    const contentInput = screen.getByLabelText(strings.noteContent) as HTMLTextAreaElement;
+    fireEvent.change(contentInput, { target: { value: "keep me" } });
+    fireEvent.click(screen.getByText(strings.saveAndUpload));
+
+    expect(onEnqueue).toHaveBeenCalledTimes(1);
+    expect(setOpen).not.toHaveBeenCalled();
+    expect(contentInput.value).toBe("keep me");
+
+    fireEvent.click(screen.getByText(strings.saveAndUpload));
+    expect(onEnqueue).toHaveBeenCalledTimes(2);
+    expect(setOpen).toHaveBeenCalledWith(false);
+    expect(contentInput.value).toBe("");
+  });
 });

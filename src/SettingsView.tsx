@@ -1,4 +1,11 @@
-import { ThemeModePreference } from "./app/prefs";
+import {
+  DEFAULT_UPLOAD_CONFLICT_POLICY,
+  ThemeModePreference,
+  UPLOAD_CONFLICT_STORAGE_KEY,
+  UploadConflictPolicy,
+  normalizeUploadConflictPolicy,
+  usePersistedState,
+} from "./app/prefs";
 import { useState } from "react";
 import {
   Alert,
@@ -42,17 +49,31 @@ function SettingsView({
   onNotify,
   themeMode,
   onThemeModeChange,
+  uploadConflict,
+  onUploadConflictChange,
   onOpenSetup,
   onOpenMcp,
 }: {
   onNotify: NotifyFn;
   themeMode?: ThemeModePreference;
   onThemeModeChange?: (mode: ThemeModePreference) => void;
+  uploadConflict?: UploadConflictPolicy;
+  onUploadConflictChange?: (policy: UploadConflictPolicy) => void;
   onOpenSetup?: () => void;
   onOpenMcp?: () => void;
 }) {
   const { flags, sitesHost, updateFlags } = useFeatures();
   const [pending, setPending] = useState<FeatureFlagName | null>(null);
+  const [localUploadConflict, setLocalUploadConflict] =
+    usePersistedState<UploadConflictPolicy>(
+      UPLOAD_CONFLICT_STORAGE_KEY,
+      DEFAULT_UPLOAD_CONFLICT_POLICY
+    );
+  const effectiveUploadConflict = normalizeUploadConflictPolicy(
+    uploadConflict ?? localUploadConflict
+  );
+  const handleUploadConflictChange =
+    onUploadConflictChange ?? setLocalUploadConflict;
 
   const toggle = async (key: FeatureFlagName, value: boolean) => {
     setPending(key);
@@ -80,6 +101,23 @@ function SettingsView({
           <ToggleButton value="system">{strings.themeSystem}</ToggleButton><ToggleButton value="light">{strings.themeLight}</ToggleButton><ToggleButton value="dark">{strings.themeDark}</ToggleButton>
         </ToggleButtonGroup>
       </Box>}
+      <Box sx={{ p: 2.5, mb: 3, bgcolor: "background.paper", border: "1px solid", borderColor: "divider", borderRadius: 3 }}>
+        <Typography variant="subtitle1" sx={{ mb: 0.5 }}>{strings.uploadConflictTitle}</Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>{strings.uploadConflictHint}</Typography>
+        <ToggleButtonGroup
+          exclusive
+          value={effectiveUploadConflict}
+          onChange={(_, policy: UploadConflictPolicy | null) =>
+            policy && handleUploadConflictChange(policy)
+          }
+          size="small"
+          aria-label={strings.uploadConflictTitle}
+        >
+          <ToggleButton value="overwrite">{strings.uploadConflictOverwrite}</ToggleButton>
+          <ToggleButton value="rename">{strings.uploadConflictRename}</ToggleButton>
+          <ToggleButton value="skip">{strings.uploadConflictSkip}</ToggleButton>
+        </ToggleButtonGroup>
+      </Box>
       {(onOpenSetup || onOpenMcp) && (
         <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap" }}>
           {onOpenSetup && (

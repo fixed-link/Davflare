@@ -39,6 +39,8 @@ export interface TransferTask {
   name: string;
   basedir: string;
   remoteKey: string;
+  /** 非覆盖上传（rename/skip）：携带 If-None-Match: * 防多端并发 TOCTOU 误覆盖 */
+  noOverwrite?: boolean;
   loaded: number;
   total: number;
   uploadId?: string;

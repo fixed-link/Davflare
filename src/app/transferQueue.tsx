@@ -20,6 +20,7 @@ const AUTO_RETRY_DELAY_MS = 3000;
 interface EnqueueRequest {
   basedir: string;
   file: File;
+  noOverwrite?: boolean;
 }
 
 interface TransferQueueActions {
@@ -90,6 +91,23 @@ export function TransferQueueProvider({
   const canceledIdsRef = useRef<Set<string>>(new Set());
   const globalPausedRef = useRef(false);
   const autoRetryRef = useRef<Map<string, number>>(new Map());
+  const retryTimersRef = useRef<Map<string, number>>(new Map());
+
+  const clearRetryTimer = (id: string) => {
+    const timer = retryTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      retryTimersRef.current.delete(id);
+    }
+  };
+
+  useEffect(
+    () => () => {
+      retryTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+      retryTimersRef.current.clear();
+    },
+    []
+  );
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -111,7 +129,7 @@ export function TransferQueueProvider({
   };
 
   const enqueue = (...requests: EnqueueRequest[]) => {
-    const newTasks: TransferTask[] = requests.map(({ basedir, file }) => ({
+    const newTasks: TransferTask[] = requests.map(({ basedir, file, noOverwrite }) => ({
       id: createId(),
       type: "upload",
       status: "pending",
@@ -119,6 +137,7 @@ export function TransferQueueProvider({
       name: file.name,
       basedir,
       remoteKey: basedir + (file.webkitRelativePath || file.name),
+      ...(noOverwrite ? { noOverwrite: true } : {}),
       loaded: 0,
       total: file.size,
     }));
@@ -171,10 +190,14 @@ export function TransferQueueProvider({
       },
     })
       .then(() => {
+        runningRef.current.delete(task.id);
+        controllersRef.current.delete(task.id);
         autoRetryRef.current.delete(task.id);
         updateTask(task.id, { status: "completed" });
       })
       .catch((error: any) => {
+        runningRef.current.delete(task.id);
+        controllersRef.current.delete(task.id);
         if (pausedIdsRef.current.has(task.id)) {
           updateTask(task.id, { status: "paused" });
           pausedIdsRef.current.delete(task.id);
@@ -193,14 +216,20 @@ export function TransferQueueProvider({
               ? { uploadId: undefined, uploadedParts: undefined, loaded: 0 }
               : {}),
           });
-          // 失败自动重试一次（3 秒后），期间用户手动重试会重置计数
+          // 失败自动重试一次（3 秒后），期间用户手动重试会重置计数；
+          // 待重试期间继续锁住同 remoteKey 后续任务，避免新版本先完成后被旧任务重试反覆盖。
           const attempts = autoRetryRef.current.get(task.id) || 0;
           if (attempts < AUTO_RETRY_MAX) {
-            window.setTimeout(() => {
+            clearRetryTimer(task.id);
+            const timer = window.setTimeout(() => {
+              retryTimersRef.current.delete(task.id);
               const current = tasksRef.current.find(
                 (item) => item.id === task.id
               );
-              if (!current || current.status !== "failed") return;
+              if (!current || current.status !== "failed") {
+                commitTasks((tasks) => [...tasks]);
+                return;
+              }
               autoRetryRef.current.set(task.id, attempts + 1);
               updateTask(task.id, {
                 status: "pending",
@@ -208,12 +237,9 @@ export function TransferQueueProvider({
                 loaded: current.uploadId ? current.loaded : 0,
               });
             }, AUTO_RETRY_DELAY_MS);
+            retryTimersRef.current.set(task.id, timer);
           }
         }
-      })
-      .finally(() => {
-        runningRef.current.delete(task.id);
-        controllersRef.current.delete(task.id);
       });
   };
 
@@ -225,10 +251,23 @@ export function TransferQueueProvider({
     // recursive finder re-picked that task forever and overflowed the
     // stack, unmounting the whole tree (blank page) while XHR may or
     // may not have already left the browser (the two save failure modes).
+    // 同路径上传（含等待 3 秒自动重试中的前序同路径任务）串行派发，避免并发 503 或旧重试反覆盖新文件。
     while (runningRef.current.size < CONCURRENCY) {
       const next = tasksRef.current.find(
         (task) =>
-          task.status === "pending" && !runningRef.current.has(task.id)
+          task.status === "pending" &&
+          !runningRef.current.has(task.id) &&
+          !(
+            task.type === "upload" &&
+            tasksRef.current.some(
+              (other) =>
+                other.id !== task.id &&
+                other.type === "upload" &&
+                (runningRef.current.has(other.id) ||
+                  retryTimersRef.current.has(other.id)) &&
+                other.remoteKey === task.remoteKey
+            )
+          )
       );
       if (!next) break;
       startTask(next);
@@ -249,6 +288,7 @@ export function TransferQueueProvider({
       enqueue,
       enqueueDownload,
       pause: (id) => {
+        clearRetryTimer(id);
         pausedIdsRef.current.add(id);
         const controller = controllersRef.current.get(id);
         if (controller) {
@@ -259,6 +299,7 @@ export function TransferQueueProvider({
         }
       },
       resume: (id) => {
+        clearRetryTimer(id);
         pausedIdsRef.current.delete(id);
         canceledIdsRef.current.delete(id);
         const current = tasksRef.current.find((item) => item.id === id);
@@ -269,6 +310,7 @@ export function TransferQueueProvider({
         });
       },
       retry: (id) => {
+        clearRetryTimer(id);
         pausedIdsRef.current.delete(id);
         canceledIdsRef.current.delete(id);
         autoRetryRef.current.delete(id);
@@ -284,6 +326,7 @@ export function TransferQueueProvider({
         setGlobalPaused(true);
         for (const task of tasksRef.current) {
           if (task.type !== "upload") continue;
+          clearRetryTimer(task.id);
           if (task.status === "in-progress") {
             pausedIdsRef.current.add(task.id);
             controllersRef.current.get(task.id)?.abort();
@@ -297,6 +340,7 @@ export function TransferQueueProvider({
         setGlobalPaused(false);
         for (const task of tasksRef.current) {
           if (task.type !== "upload" || task.status !== "paused") continue;
+          clearRetryTimer(task.id);
           pausedIdsRef.current.delete(task.id);
           canceledIdsRef.current.delete(task.id);
           updateTask(task.id, {
@@ -307,6 +351,7 @@ export function TransferQueueProvider({
         }
       },
       cancel: (id) => {
+        clearRetryTimer(id);
         canceledIdsRef.current.add(id);
         const controller = controllersRef.current.get(id);
         if (controller) {
@@ -317,6 +362,7 @@ export function TransferQueueProvider({
         }
       },
       remove: (id) => {
+        clearRetryTimer(id);
         commitTasks((tasks) => tasks.filter((task) => task.id !== id));
       },
       clearCompleted: () => {
@@ -327,6 +373,9 @@ export function TransferQueueProvider({
         );
       },
       clearFailed: () => {
+        for (const task of tasksRef.current) {
+          if (task.status === "failed") clearRetryTimer(task.id);
+        }
         commitTasks((tasks) =>
           tasks.filter((task) => task.status !== "failed")
         );

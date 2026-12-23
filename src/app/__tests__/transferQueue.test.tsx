@@ -319,4 +319,85 @@ describe("transferQueue 状态机", () => {
     expect(result.current.tasks[0].uploadId).toBe("u-callback");
     expect(result.current.tasks[0].status).toBe("completed");
   });
+
+  test("同路径上传串行执行：先发任务完成前不并发写同一 remoteKey，异名任务可并发补位", async () => {
+    let releaseFirstSameKey: (value?: unknown) => void = () => {};
+    let releaseOtherKey: (value?: unknown) => void = () => {};
+    mockProcess
+      .mockImplementationOnce(() => new Promise((r) => (releaseFirstSameKey = r)))
+      .mockImplementationOnce(() => new Promise((r) => (releaseOtherKey = r)))
+      .mockImplementationOnce(() => Promise.resolve());
+
+    const { result } = renderHook(useQueue, { wrapper: TransferQueueProvider });
+    act(() => {
+      result.current.actions.enqueue(
+        { basedir: "docs/", file: makeFile("same.txt", 10) },
+        { basedir: "docs/", file: makeFile("same.txt", 20) },
+        { basedir: "docs/", file: makeFile("other.txt", 30) }
+      );
+    });
+    await flushMicrotasks();
+
+    // 第一个 same.txt 与第三个 other.txt 并发运行；第二个 same.txt 等待同路径释放
+    expect(mockProcess).toHaveBeenCalledTimes(2);
+    expect(result.current.tasks[0].status).toBe("in-progress");
+    expect(result.current.tasks[1].status).toBe("pending");
+    expect(result.current.tasks[2].status).toBe("in-progress");
+
+    act(() => {
+      releaseFirstSameKey();
+    });
+    await flushMicrotasks();
+
+    // 第一个 same.txt 完成后立即按序派发第二个 same.txt 覆盖写入
+    expect(mockProcess).toHaveBeenCalledTimes(3);
+    expect(result.current.tasks[0].status).toBe("completed");
+    expect(result.current.tasks[1].status).toBe("completed");
+
+    act(() => {
+      releaseOtherKey();
+    });
+    await flushMicrotasks();
+    expect(result.current.tasks[2].status).toBe("completed");
+  });
+
+  test("同路径前序任务失败等待 3 秒自动重试期间锁住后续同名任务，杜绝旧任务重试反覆盖新任务", async () => {
+    vi.useFakeTimers();
+    const order: number[] = [];
+    mockProcess
+      .mockImplementationOnce(async ({ task }: any) => {
+        order.push(task.total);
+        throw new Error("transient");
+      })
+      .mockImplementationOnce(async ({ task }: any) => {
+        order.push(task.total);
+      })
+      .mockImplementationOnce(async ({ task }: any) => {
+        order.push(task.total);
+      });
+
+    const { result } = renderHook(useQueue, { wrapper: TransferQueueProvider });
+    act(() => {
+      result.current.actions.enqueue(
+        { basedir: "docs/", file: makeFile("same.txt", 1) },
+        { basedir: "docs/", file: makeFile("same.txt", 2) }
+      );
+    });
+    await flushMicrotasks();
+
+    // v1 (size=1) 首次失败进入 3s 自动重试期，v2 (size=2) 必须继续保持 pending 不能抢跑
+    expect(result.current.tasks[0].status).toBe("failed");
+    expect(result.current.tasks[1].status).toBe("pending");
+    expect(order).toEqual([1]);
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    await flushMicrotasks();
+
+    // v1 重试完成后才执行 v2，落盘顺序严格为 [1, 1, 2]
+    expect(order).toEqual([1, 1, 2]);
+    expect(result.current.tasks[0].status).toBe("completed");
+    expect(result.current.tasks[1].status).toBe("completed");
+  });
 });

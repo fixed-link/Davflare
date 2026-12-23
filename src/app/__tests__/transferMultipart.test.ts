@@ -609,4 +609,60 @@ describe("其余小分支", () => {
     await multipartUpload("big.bin", bigFile(SIZE_LIMIT));
     expect(MockXHR.sends).toBe(1);
   });
+
+  test("processTransferTask 拦截目录穿越与内部前缀，并在 noOverwrite 时携带 If-None-Match: *", async () => {
+    for (const badKey of [
+      "",
+      "docs/",
+      "../secret.txt",
+      "docs/../secret.txt",
+      "_$flaredrive$/thumbnails/evil.png",
+      "docs/_$flaredrive$/x.txt",
+      "docs\\evil.txt",
+    ]) {
+      await expect(
+        processTransferTask({
+          task: {
+            id: "bad",
+            type: "upload",
+            status: "in-progress",
+            file: new File(["x"], "a.txt"),
+            name: "a.txt",
+            basedir: "",
+            remoteKey: badKey,
+            loaded: 0,
+            total: 1,
+          },
+        })
+      ).rejects.toThrow();
+    }
+
+    // 大文件 noOverwrite=true 时 create 与 complete 均带 If-None-Match: *
+    mockAuthFetch
+      .mockResolvedValueOnce(jsonResponse({}, true, 201)) // MKCOL
+      .mockResolvedValueOnce(okCreate())
+      .mockResolvedValueOnce(okComplete());
+    const file = bigFile(SIZE_LIMIT, "application/octet-stream");
+    const res = await processTransferTask({
+      task: {
+        id: "no-overwrite-big",
+        type: "upload",
+        status: "in-progress",
+        file,
+        name: file.name,
+        basedir: "sub/",
+        remoteKey: `sub/${file.name}`,
+        noOverwrite: true,
+        loaded: 0,
+        total: file.size,
+      },
+    });
+    expect(res.ok).toBe(true);
+    const createHeaders = (mockAuthFetch.mock.calls[1][1] as RequestInit)
+      .headers as Record<string, string>;
+    expect(createHeaders["If-None-Match"]).toBe("*");
+    const completeHeaders = (mockAuthFetch.mock.calls[2][1] as RequestInit)
+      .headers as Record<string, string>;
+    expect(completeHeaders["If-None-Match"]).toBe("*");
+  });
 });

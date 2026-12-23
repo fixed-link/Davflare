@@ -1567,4 +1567,85 @@ describe("webdav POST multipart (uploads/complete)", () => {
     expect(response.status).toBe(405);
     expect(response.headers.get("Allow")).toContain("PUT");
   });
+
+  test("POST ?uploads enforces collection/parent/If-None-Match guards and complete releases replaced thumbnail", async () => {
+    const bucket = new InMemoryBucket();
+    const oldThumb = "a".repeat(40);
+    const newThumb = "b".repeat(40);
+    bucket.seed([
+      {
+        key: "dir",
+        body: "",
+        httpMetadata: { contentType: "application/x-directory" },
+        customMetadata: { resourcetype: "<collection />" },
+      },
+      {
+        key: "existing.bin",
+        body: "old",
+        customMetadata: { thumbnail: oldThumb },
+      },
+      { key: `_$flaredrive$/thumbnails/${oldThumb}.png`, body: "old-png" },
+      { key: `_$flaredrive$/thumbnails/refs/${oldThumb}/existing.bin`, body: "" },
+      { key: `_$flaredrive$/thumbnails/${newThumb}.png`, body: "new-png" },
+    ]);
+
+    // 1) 目标是已存在目录 → 405，禁止用分块上传覆盖目录
+    const onDir = await call(
+      req("/webdav/dir?uploads", "POST", { Authorization: AUTH }),
+      makeEnv(bucket)
+    );
+    expect(onDir.status).toBe(405);
+
+    // 2) 父路径不是目录（甚至是普通文件）→ 409
+    const badParent = await call(
+      req("/webdav/existing.bin/child.bin?uploads", "POST", { Authorization: AUTH }),
+      makeEnv(bucket)
+    );
+    expect(badParent.status).toBe(409);
+
+    // 3) If-None-Match: * 命中已存在对象 → 412，拒绝覆盖
+    const noOverwrite = await call(
+      req("/webdav/existing.bin?uploads", "POST", {
+        Authorization: AUTH,
+        "If-None-Match": "*",
+      }),
+      makeEnv(bucket)
+    );
+    expect(noOverwrite.status).toBe(412);
+
+    // 4) 正常覆盖模式分块替换后释放旧缩略图引用
+    const create = await call(
+      req("/webdav/existing.bin?uploads", "POST", {
+        Authorization: AUTH,
+        "fd-thumbnail": newThumb,
+      }),
+      makeEnv(bucket)
+    );
+    expect(create.status).toBe(200);
+    const { uploadId } = JSON.parse(await create.text());
+    const part1 = await call(
+      withRawBody(
+        req(`/webdav/existing.bin?uploadId=${uploadId}&partNumber=1`, "PUT", {
+          Authorization: AUTH,
+        }),
+        new TextEncoder().encode("replaced")
+      ),
+      makeEnv(bucket)
+    );
+    const etag1 = part1.headers.get("etag") ?? "";
+    const complete = await call(
+      req(
+        `/webdav/existing.bin?uploadId=${uploadId}`,
+        "POST",
+        { Authorization: AUTH, "Content-Type": "application/json" },
+        JSON.stringify({ parts: [{ partNumber: 1, etag: etag1 }] })
+      ),
+      makeEnv(bucket)
+    );
+    expect(complete.status).toBe(200);
+    expect(bucket.rawText("existing.bin")).toBe("replaced");
+    expect(
+      await bucket.asBucket().head(`_$flaredrive$/thumbnails/${oldThumb}.png`)
+    ).toBeNull();
+  });
 });

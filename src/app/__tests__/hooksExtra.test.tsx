@@ -11,6 +11,7 @@ import { useDragDropUpload } from "../useDragDropUpload";
 import { usePasteUpload } from "../usePasteUpload";
 import { uploadPastedImagesToHost } from "../pasteImageHost";
 import { transferKeys, useUploadInputs } from "../useUploadInputs";
+import { translate } from "../strings";
 import { useTransferQueue, useUploadEnqueue } from "../transferQueue";
 import { collectFilesFromDataTransfer, copyPaste, fetchPath } from "../transfer";
 import { FileItem } from "../types";
@@ -468,15 +469,17 @@ describe("usePasteUpload", () => {
     return event;
   }
 
-  test("图床关闭：剪贴板文件入队；普通命名保留、无名图片盖时间戳", () => {
+  test("图床关闭：剪贴板文件入队；普通命名保留、同毫秒多张无名图片不重名", () => {
     const { enqueue, onNotify } = setup();
     const named = new File(["a"], "photo.jpg", { type: "image/jpeg" });
-    const generic = new File(["b"], "image.png", { type: "image/png" });
+    const generic1 = new File(["b"], "image.png", { type: "image/png" });
+    const generic2 = new File(["c"], "image.png", { type: "image/png" });
     const items = [
       { kind: "string" },
       { kind: "file", getAsFile: () => null },
       { kind: "file", getAsFile: () => named },
-      { kind: "file", getAsFile: () => generic },
+      { kind: "file", getAsFile: () => generic1 },
+      { kind: "file", getAsFile: () => generic2 },
     ];
     act(() => {
       window.dispatchEvent(pasteEvent(items));
@@ -485,6 +488,8 @@ describe("usePasteUpload", () => {
     const queued = enqueue.mock.calls[0][0] as File[];
     expect(queued[0].name).toBe("photo.jpg");
     expect(queued[1].name).not.toBe("image.png");
+    expect(queued[2].name).not.toBe("image.png");
+    expect(queued[1].name).not.toBe(queued[2].name);
     expect(queued[1].type).toBe("image/png");
     expect(onNotify).toHaveBeenCalled();
     expect(mockHostUpload).not.toHaveBeenCalled();
@@ -550,6 +555,33 @@ describe("usePasteUpload", () => {
     expect(enqueue).not.toHaveBeenCalled();
     input.remove();
   });
+
+  test("跳过模式下入队数为 0 不弹入队 toast；异步返回部分入队数按实际数量提示", async () => {
+    const onNotifyZero = vi.fn();
+    setup(vi.fn(() => 0), onNotifyZero);
+    const f1 = new File(["a"], "dup.txt", { type: "text/plain" });
+    act(() => {
+      window.dispatchEvent(pasteEvent([{ kind: "file", getAsFile: () => f1 }]));
+    });
+    expect(onNotifyZero).not.toHaveBeenCalled();
+
+    const onNotifyPartial = vi.fn();
+    setup(vi.fn(() => Promise.resolve(1)), onNotifyPartial);
+    const img1 = new File(["a"], "one.png", { type: "image/png" });
+    const img2 = new File(["b"], "two.png", { type: "image/png" });
+    await act(async () => {
+      window.dispatchEvent(
+        pasteEvent([
+          { kind: "file", getAsFile: () => img1 },
+          { kind: "file", getAsFile: () => img2 },
+        ])
+      );
+    });
+    expect(onNotifyPartial).toHaveBeenCalledWith(
+      translate("enqueuedUploads", { count: 1 }),
+      "success"
+    );
+  });
 });
 
 describe("useUploadInputs / transferKeys", () => {
@@ -581,17 +613,57 @@ describe("useUploadInputs / transferKeys", () => {
   });
 });
 
-describe("useUploadInputs takenForCwd", () => {
-  function Probe({ cwd, list }: { cwd: string; list: FileItem[] }) {
-    const { takenForCwd, enqueueToDir } = useUploadInputs({ cwd, files: list });
+describe("useUploadInputs conflict policies", () => {
+  function Probe({
+    cwd,
+    list,
+    policy,
+    onNotify,
+  }: {
+    cwd: string;
+    list: FileItem[];
+    policy?: "overwrite" | "rename" | "skip";
+    onNotify?: ReturnType<typeof vi.fn>;
+  }) {
+    const { enqueueToDir } = useUploadInputs({
+      cwd,
+      files: list,
+      conflictPolicy: policy,
+      onNotify,
+    });
     return (
-      <button onClick={() => enqueueToDir([new File(["x"], "dup.txt")], cwd, takenForCwd)}>
+      <button onClick={() => enqueueToDir([new File(["x"], "dup.txt")], cwd)}>
         enq
       </button>
     );
   }
 
-  test("进行中任务占位名参与重名规避（renamed 入队）", () => {
+  test("默认 overwrite：目录已存在同名或进行中任务占名均直接保持原文件名覆盖", () => {
+    mockUploadEnqueueFn.mockReset();
+    mockFetchPath.mockReset();
+    const task = {
+      id: "t1",
+      type: "upload",
+      status: "in-progress",
+      name: "dup.txt",
+      basedir: "docs/",
+      remoteKey: "docs/dup.txt",
+      loaded: 0,
+      total: 1,
+    };
+    mockUseTransferQueue.mockReturnValue([task]);
+    render(<Probe cwd="docs/" list={[makeFile("dup.txt")]} />);
+    fireEvent.click(screen.getByText("enq"));
+    const queued = mockUploadEnqueueFn.mock.calls[0] as Array<{
+      file: File;
+      basedir: string;
+    }>;
+    expect(queued[0].file.name).toBe("dup.txt");
+    expect(queued[0].basedir).toBe("docs/");
+    expect(mockFetchPath).not.toHaveBeenCalled();
+  });
+
+  test("rename 模式：进行中任务占位名参与重名规避（renamed 入队）", () => {
     mockUploadEnqueueFn.mockReset();
     const task = {
       id: "t1",
@@ -604,7 +676,7 @@ describe("useUploadInputs takenForCwd", () => {
       total: 1,
     };
     mockUseTransferQueue.mockReturnValue([task]);
-    render(<Probe cwd="docs/" list={[]} />);
+    render(<Probe cwd="docs/" list={[]} policy="rename" />);
     fireEvent.click(screen.getByText("enq"));
     const queued = mockUploadEnqueueFn.mock.calls[0] as Array<{
       file: File;
@@ -614,7 +686,7 @@ describe("useUploadInputs takenForCwd", () => {
     expect(queued[0].basedir).toBe("docs/");
   });
 
-  test("canceled/completed 与非本目录任务不占名，非 upload 任务跳过", () => {
+  test("rename 模式：canceled/completed 与非本目录任务不占名，非 upload 任务跳过", () => {
     mockUploadEnqueueFn.mockReset();
     mockUseTransferQueue.mockReturnValue([
       { id: "1", type: "download", status: "in-progress", name: "x", basedir: "docs/", remoteKey: "docs/x" },
@@ -622,7 +694,7 @@ describe("useUploadInputs takenForCwd", () => {
       { id: "3", type: "upload", status: "completed", name: "dup.txt", basedir: "docs/", remoteKey: "docs/dup.txt" },
       { id: "4", type: "upload", status: "in-progress", name: "dup.txt", basedir: "other/", remoteKey: "other/dup.txt" },
     ]);
-    render(<Probe cwd="docs/" list={[]} />);
+    render(<Probe cwd="docs/" list={[]} policy="rename" />);
     fireEvent.click(screen.getByText("enq"));
     const queued = mockUploadEnqueueFn.mock.calls[0] as Array<{
       file: File;
@@ -630,23 +702,193 @@ describe("useUploadInputs takenForCwd", () => {
     expect(queued[0].file.name).toBe("dup.txt");
   });
 
-  test("remoteKey 不以 cwd 开头时回退 task.name 占位", () => {
+  test("rename 模式：remoteKey 不以 cwd 开头时回退 task.name 占位，非权威 cwd / 跨子目录走 fetchPath，预检失败 fail-closed", async () => {
     mockUploadEnqueueFn.mockReset();
+    const onNotify = vi.fn();
     mockUseTransferQueue.mockReturnValue([
       { id: "5", type: "upload", status: "in-progress", name: "dup.txt", basedir: "docs/", remoteKey: "elsewhere/dup.txt" },
+      { id: "6", type: "upload", status: "pending", name: "sub.txt", basedir: "sub/", remoteKey: "sub/sub.txt" },
     ]);
-    render(<Probe cwd="docs/" list={[]} />);
-    fireEvent.click(screen.getByText("enq"));
-    const queued = mockUploadEnqueueFn.mock.calls[0] as Array<{ file: File }>;
-    expect(queued[0].file.name).toBe("dup (2).txt");
+    const { result, rerender } = renderHook(
+      ({ cwdReady }: { cwdReady?: boolean }) =>
+        useUploadInputs({
+          cwd: "docs/",
+          files: [],
+          cwdReady,
+          conflictPolicy: "rename",
+          onNotify,
+        }),
+      { initialProps: { cwdReady: true } }
+    );
+    act(() => {
+      result.current.enqueueToDir([new File(["x"], "dup.txt")], "docs/");
+    });
+    expect(mockUploadEnqueueFn.mock.calls[0][0].file.name).toBe("dup (2).txt");
+    expect(mockUploadEnqueueFn.mock.calls[0][0].noOverwrite).toBe(true);
+
+    // cwdReady=false（例如处于全局搜索或列表未就绪）：不盲信空 files，必须走 fetchPath
+    rerender({ cwdReady: false });
+    mockUploadEnqueueFn.mockReset();
+    mockFetchPath.mockResolvedValueOnce([makeFile("real.txt")]);
+    await act(async () => {
+      await result.current.enqueueToDir([new File(["a"], "real.txt")], "docs/");
+    });
+    expect(mockUploadEnqueueFn.mock.calls[0][0].file.name).toBe("real (2).txt");
+
+    mockUploadEnqueueFn.mockReset();
+    mockFetchPath.mockResolvedValueOnce([makeFile("exist.txt")]);
+    await act(async () => {
+      await result.current.enqueueToDir(
+        [new File(["a"], "exist.txt"), new File(["b"], "sub.txt")],
+        "sub/"
+      );
+    });
+    expect(mockUploadEnqueueFn.mock.calls[0][0].file.name).toBe("exist (2).txt");
+    expect(mockUploadEnqueueFn.mock.calls[0][1].file.name).toBe("sub (2).txt");
+
+    // fetchPath 异常时 fail-closed：拒绝入队并报错，防止静默覆盖
+    mockUploadEnqueueFn.mockReset();
+    onNotify.mockReset();
+    mockFetchPath.mockRejectedValueOnce(new Error("net"));
+    await act(async () => {
+      const count = await result.current.enqueueToDir([new File(["a"], "fresh.txt")], "sub/");
+      expect(count).toBe(0);
+    });
+    expect(mockUploadEnqueueFn).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith("net", "error");
   });
 
-  test("空入队列表不触发 uploadEnqueue", () => {
+  test("skip 模式：普通同名跳过并提示、非同名带 noOverwrite 入队，支持 takenOverride、嵌套目录与 fail-closed", async () => {
+    mockUploadEnqueueFn.mockReset();
+    mockUseTransferQueue.mockReturnValue([]);
+    const onNotify = vi.fn();
+    const existingDir: FileItem = {
+      key: "docs/photos",
+      name: "photos",
+      isDir: true,
+      size: 0,
+      uploaded: "",
+      contentType: "application/x-directory",
+    };
+    const { result } = renderHook(() =>
+      useUploadInputs({
+        cwd: "docs/",
+        files: [makeFile("dup.txt"), existingDir],
+        conflictPolicy: "skip",
+        onNotify,
+      })
+    );
+
+    // 1) 当前目录：dup.txt 跳过，ok.txt 带 noOverwrite 入队
+    act(() => {
+      const count = result.current.enqueueToDir(
+        [new File(["1"], "dup.txt"), new File(["2"], "ok.txt")],
+        "docs/"
+      );
+      expect(count).toBe(1);
+    });
+    expect(onNotify).toHaveBeenCalledWith(
+      translate("skippedDuplicateUploads", { count: 1 }),
+      "info"
+    );
+    expect(mockUploadEnqueueFn).toHaveBeenCalledTimes(1);
+    expect(mockUploadEnqueueFn.mock.calls[0][0].file.name).toBe("ok.txt");
+    expect(mockUploadEnqueueFn.mock.calls[0][0].noOverwrite).toBe(true);
+
+    // 2) 全部同名时返回 0 且不调用 uploadEnqueue，支持显式 takenOverride
+    mockUploadEnqueueFn.mockReset();
+    onNotify.mockReset();
+    act(() => {
+      const count = result.current.enqueueToDir(
+        [new File(["1"], "override.txt")],
+        "docs/",
+        ["override.txt"]
+      );
+      expect(count).toBe(0);
+    });
+    expect(mockUploadEnqueueFn).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith(
+      translate("skippedDuplicateUploads", { count: 1 }),
+      "info"
+    );
+
+    // 3) 文件夹上传进入已存在目录 photos/：按层并发检查现有子目录，仅跳过已存在的 photos/old.jpg 与 photos/sub/deep.jpg
+    mockUploadEnqueueFn.mockReset();
+    onNotify.mockReset();
+    mockFetchPath
+      .mockResolvedValueOnce([
+        { ...makeFile("old.jpg"), key: "docs/photos/old.jpg" },
+        { ...existingDir, key: "docs/photos/sub", name: "sub" },
+      ])
+      .mockResolvedValueOnce([
+        { ...makeFile("deep.jpg"), key: "docs/photos/sub/deep.jpg" },
+      ]);
+    const fOld = new File(["1"], "old.jpg");
+    Object.defineProperty(fOld, "webkitRelativePath", { value: "photos/old.jpg" });
+    const fNew = new File(["2"], "new.jpg");
+    Object.defineProperty(fNew, "webkitRelativePath", { value: "photos/new.jpg" });
+    const fSub = new File(["3"], "deep.jpg");
+    Object.defineProperty(fSub, "webkitRelativePath", { value: "photos/sub/deep.jpg" });
+    const fFreshDir = new File(["4"], "x.jpg");
+    Object.defineProperty(fFreshDir, "webkitRelativePath", { value: "photos/fresh/x.jpg" });
+
+    await act(async () => {
+      const count = await result.current.enqueueToDir(
+        [fOld, fNew, fSub, fFreshDir],
+        "docs/"
+      );
+      expect(count).toBe(2);
+    });
+    expect(onNotify).toHaveBeenCalledWith(
+      translate("skippedDuplicateUploads", { count: 2 }),
+      "info"
+    );
+    expect(mockUploadEnqueueFn.mock.calls[0]).toHaveLength(2);
+
+    // 子目录预检失败时 fail-closed，不入队
+    mockUploadEnqueueFn.mockReset();
+    onNotify.mockReset();
+    mockFetchPath.mockRejectedValueOnce(new Error("subtree fail"));
+    await act(async () => {
+      const count = await result.current.enqueueToDir([fOld], "docs/");
+      expect(count).toBe(0);
+    });
+    expect(mockUploadEnqueueFn).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith("subtree fail", "error");
+
+    // 4) 跨子目录（拖拽到子文件夹）：fetchPath 成功与 fail-closed 失败分支
+    mockUploadEnqueueFn.mockReset();
+    onNotify.mockReset();
+    mockFetchPath.mockResolvedValueOnce([makeFile("taken.txt")]);
+    await act(async () => {
+      const count = await result.current.enqueueToDir(
+        [new File(["1"], "taken.txt"), new File(["2"], "keep.txt")],
+        "other/"
+      );
+      expect(count).toBe(1);
+    });
+    expect(mockUploadEnqueueFn.mock.calls[0][0].file.name).toBe("keep.txt");
+
+    mockUploadEnqueueFn.mockReset();
+    onNotify.mockReset();
+    mockFetchPath.mockRejectedValueOnce(new Error("boom"));
+    await act(async () => {
+      const count = await result.current.enqueueToDir(
+        [new File(["1"], "any.txt")],
+        "other/"
+      );
+      expect(count).toBe(0);
+    });
+    expect(mockUploadEnqueueFn).not.toHaveBeenCalled();
+    expect(onNotify).toHaveBeenCalledWith("boom", "error");
+  });
+
+  test("空入队列表与无参调用不触发 uploadEnqueue", () => {
     mockUploadEnqueueFn.mockReset();
     mockUseTransferQueue.mockReturnValue([]);
     function EmptyProbe() {
-      const { enqueueToDir } = useUploadInputs({ cwd: "", files: [] });
-      return <button onClick={() => enqueueToDir([], "", [])}>empty</button>;
+      const { enqueueToDir } = useUploadInputs();
+      return <button onClick={() => enqueueToDir([], "")}>empty</button>;
     }
     render(<EmptyProbe />);
     fireEvent.click(screen.getByText("empty"));

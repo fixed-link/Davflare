@@ -1192,6 +1192,28 @@ async function handlePostCreateMultipart({
   path: string;
   request: Request;
 }): Promise<Response> {
+  if (path === "" || new URL(request.url).pathname.endsWith("/")) {
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+  if (!path.startsWith(INTERNAL_PREFIX)) {
+    const lockResponse = await assertLockPermission(request, bucket, path);
+    if (lockResponse !== null) {
+      return lockResponse;
+    }
+    if (await isCollectionPath(bucket, path)) {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+    if (!(await hasCollectionResource(bucket, getParentPath(path)))) {
+      return new Response("Conflict", { status: 409 });
+    }
+  }
+  if (
+    request.headers.get("If-None-Match")?.trim() === "*" &&
+    (await bucket.head(path)) !== null
+  ) {
+    return new Response("Preconditions failed", { status: 412 });
+  }
+
   const rawThumbnail = request.headers.get("fd-thumbnail");
   const thumbnail = isValidThumbnailDigest(rawThumbnail) ? rawThumbnail : undefined;
   const customMetadata = thumbnail ? { thumbnail } : undefined;
@@ -1200,7 +1222,7 @@ async function handlePostCreateMultipart({
     await addThumbnailRef(bucket, thumbnail, path);
   }
   const multipartUpload = await bucket.createMultipartUpload(path, {
-    httpMetadata: request.headers,
+    httpMetadata: uploadHttpMetadata(request.headers, path),
     customMetadata,
   });
   return new Response(JSON.stringify({ key: multipartUpload.key, uploadId: multipartUpload.uploadId }));
@@ -1234,10 +1256,25 @@ async function handlePostCompleteMultipart({
     return new Response("Bad Request", { status: 400 });
   }
 
+  if (!path.startsWith(INTERNAL_PREFIX) && (await isCollectionPath(bucket, path))) {
+    await multipartUpload.abort().catch(() => {});
+    return new Response("Method Not Allowed", { status: 405 });
+  }
+  const existing = await bucket.head(path);
+  if (request.headers.get("If-None-Match")?.trim() === "*" && existing !== null) {
+    await multipartUpload.abort().catch(() => {});
+    return new Response("Preconditions failed", { status: 412 });
+  }
+  const previousThumbnail = existing?.customMetadata?.thumbnail;
+
   try {
     const object = await multipartUpload.complete(
       (completeBody as { parts: R2UploadedPart[] }).parts
     );
+    const nextThumbnail = object.customMetadata?.thumbnail;
+    if (previousThumbnail && previousThumbnail !== nextThumbnail) {
+      await releaseThumbnailRef(bucket, previousThumbnail, path);
+    }
     return new Response(null, {
       headers: { etag: object.httpEtag },
     });

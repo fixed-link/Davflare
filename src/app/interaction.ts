@@ -33,14 +33,26 @@ export function parentKey(key: string) {
   return index >= 0 ? trimmed.slice(0, index + 1) : "";
 }
 
+let lastPasteStamp = "";
+let pasteStampSeq = 0;
+
 export function stampPastedName(file: File) {
   const subtype = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
   const ext = subtype.split("+")[0] || "png";
   const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${strings.pastedImage} ${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(
+  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(
     now.getDate()
-  )}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}.${ext}`;
+  )}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(
+    now.getSeconds()
+  )}-${pad(now.getMilliseconds(), 3)}`;
+  if (stamp === lastPasteStamp) {
+    pasteStampSeq += 1;
+    return `${strings.pastedImage} ${stamp}-${pasteStampSeq}.${ext}`;
+  }
+  lastPasteStamp = stamp;
+  pasteStampSeq = 1;
+  return `${strings.pastedImage} ${stamp}.${ext}`;
 }
 
 export function dragHasFiles(event: DragEvent | React.DragEvent) {

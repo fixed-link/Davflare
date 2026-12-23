@@ -32,6 +32,7 @@ export function useFolderListing(options: {
   const [loadingMore, setLoadingMore] = useState(false);
   const paging = useRef(false);
   const [pageError, setPageError] = useState(false);
+  const [listingError, setListingError] = useState(false);
   const active = useRef<AbortController>();
   const loadedListingKey = useRef<string | null>(null);
 
@@ -54,12 +55,14 @@ export function useFolderListing(options: {
     setLoadingMore(false);
     if (route.kind !== "folder") {
       setFiles([]);
+      setListingError(false);
       setLoading(false);
       loadedListingKey.current = listingKey;
       return;
     }
     if (username === null) {
       setFiles([]);
+      setListingError(false);
       setLoading(false);
       return;
     }
@@ -85,11 +88,13 @@ export function useFolderListing(options: {
       }
       const listingChanged = loadedListingKey.current !== listingKey;
       loadedListingKey.current = listingKey;
+      setListingError(false);
       if (listingChanged) options.onListingChanged();
     } catch (error) {
       if (request.signal.aborted) return;
       const alreadyLoaded = loadedListingKey.current === listingKey;
       loadedListingKey.current = listingKey;
+      setListingError(true);
       if (!alreadyLoaded) setFiles([]);
       onNotify(errorMessage(error), "error", {
         duration: 8000,
@@ -188,12 +193,15 @@ export function useFolderListing(options: {
 
   const listingPending =
     loading || (route.kind === "folder" && loadedListingKey.current !== listingKey);
+  const cwdListingReady =
+    route.kind === "folder" && !isGlobalSearch && !listingPending && !listingError;
 
   return {
     files,
     setFiles,
     listingKey,
     listingPending,
+    cwdListingReady,
     isGlobalSearch,
     loadListing,
     loadMore,

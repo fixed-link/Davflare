@@ -722,7 +722,7 @@ describe("Main 拖拽入文件夹", () => {
     expect(props.navigate).not.toHaveBeenCalled();
   });
 
-  test("外部文件拖入文件夹 → 查询目标目录占用并入队", async () => {
+  test("外部文件拖入文件夹 → 按冲突策略直接入队目标目录", async () => {
     renderMain();
     await waitFor(() => expect(screen.getByText("docs")).toBeInTheDocument());
     const dropped = new File(["x"], "drop.txt");
@@ -732,6 +732,55 @@ describe("Main 拖拽入文件夹", () => {
     await waitFor(() =>
       expect(mockEnqueue).toHaveBeenCalledWith({ file: dropped, basedir: "docs/" })
     );
+  });
+
+  test("Main 上传冲突策略联动：默认直接覆盖同名文件，rename 改名，skip 跳过并通知", async () => {
+    // 1) 默认 overwrite：当前目录已有 a.txt，拖拽同名 a.txt 保持原名直接覆盖
+    localStorage.removeItem("flaredrive.uploadConflict");
+    mockFetchPath.mockResolvedValue([file, folder]);
+    const first = renderMain();
+    await waitFor(() => expect(screen.getByText("a.txt")).toBeInTheDocument());
+    mockCollect.mockResolvedValueOnce([new File(["new"], "a.txt")]);
+    const dt = { types: ["Files"], files: [] };
+    const drop1 = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop1, "dataTransfer", { value: dt });
+    window.dispatchEvent(drop1);
+    await waitFor(() => expect(mockEnqueue).toHaveBeenCalledTimes(1));
+    expect(mockEnqueue.mock.calls[0][0].file.name).toBe("a.txt");
+    first.unmount();
+
+    // 2) rename：生成 a (2).txt
+    mockEnqueue.mockReset();
+    localStorage.setItem("flaredrive.uploadConflict", JSON.stringify("rename"));
+    const second = renderMain();
+    await waitFor(() => expect(screen.getByText("a.txt")).toBeInTheDocument());
+    mockCollect.mockResolvedValueOnce([new File(["new"], "a.txt")]);
+    const drop2 = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop2, "dataTransfer", { value: dt });
+    window.dispatchEvent(drop2);
+    await waitFor(() => expect(mockEnqueue).toHaveBeenCalledTimes(1));
+    expect(mockEnqueue.mock.calls[0][0].file.name).toBe("a (2).txt");
+    second.unmount();
+
+    // 3) skip：跳过同名 a.txt 并弹出提示
+    mockEnqueue.mockReset();
+    localStorage.setItem("flaredrive.uploadConflict", JSON.stringify("skip"));
+    const onNotify = vi.fn();
+    const third = renderMain({ kind: "folder", path: "" }, { onNotify });
+    await waitFor(() => expect(screen.getByText("a.txt")).toBeInTheDocument());
+    mockCollect.mockResolvedValueOnce([new File(["new"], "a.txt")]);
+    const drop3 = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop3, "dataTransfer", { value: dt });
+    window.dispatchEvent(drop3);
+    await waitFor(() =>
+      expect(onNotify).toHaveBeenCalledWith(
+        translate("skippedDuplicateUploads", { count: 1 }),
+        "info"
+      )
+    );
+    expect(mockEnqueue).not.toHaveBeenCalled();
+    third.unmount();
+    localStorage.removeItem("flaredrive.uploadConflict");
   });
 
   test("内部拖拽仅自身时不动作", async () => {

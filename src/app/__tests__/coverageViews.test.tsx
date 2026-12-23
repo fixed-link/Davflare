@@ -614,3 +614,32 @@ test("appearance settings select all supported modes without deselecting the act
   fireEvent.click(screen.getByRole("button",{name:strings.themeDark}));expect(onChange).toHaveBeenLastCalledWith("dark");
   fireEvent.click(screen.getByRole("button",{name:strings.themeSystem}));expect(onChange).toHaveBeenCalledTimes(2);
 });
+
+test("upload conflict settings support controlled callback and uncontrolled localStorage persistence", () => {
+  localStorage.clear();
+  mockUseFeatures.mockReturnValue({flags:DEFAULT_FEATURE_FLAGS,sitesHost:"sites.test",updateFlags:vi.fn()});
+  const onConflictChange = vi.fn();
+  const { unmount } = render(
+    <SettingsView
+      onNotify={vi.fn()}
+      uploadConflict="overwrite"
+      onUploadConflictChange={onConflictChange}
+    />
+  );
+  fireEvent.click(screen.getByRole("button", { name: strings.uploadConflictRename }));
+  expect(onConflictChange).toHaveBeenLastCalledWith("rename");
+  fireEvent.click(screen.getByRole("button", { name: strings.uploadConflictSkip }));
+  expect(onConflictChange).toHaveBeenLastCalledWith("skip");
+  // 点击当前激活项（overwrite）不应取消选中
+  fireEvent.click(screen.getByRole("button", { name: strings.uploadConflictOverwrite }));
+  expect(onConflictChange).toHaveBeenCalledTimes(2);
+  unmount();
+
+  // 非受控渲染：默认选中「直接覆盖」，点击切换写入 localStorage
+  render(<SettingsView onNotify={vi.fn()} />);
+  expect(
+    screen.getByRole("button", { name: strings.uploadConflictOverwrite })
+  ).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: strings.uploadConflictSkip }));
+  expect(localStorage.getItem("flaredrive.uploadConflict")).toBe('"skip"');
+});

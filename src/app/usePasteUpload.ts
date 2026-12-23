@@ -19,7 +19,7 @@ import { translate } from "./strings";
  */
 export function usePasteUpload(options: {
   active: boolean;
-  enqueueToCwd?: (files: File[]) => void;
+  enqueueToCwd?: (files: File[]) => void | number | Promise<number>;
   onNotify: NotifyFn;
   /** 图床功能开关；关则图片也只入队当前目录 */
   imageHostEnabled?: boolean;
@@ -48,9 +48,29 @@ export function usePasteUpload(options: {
       const named = pasted.map(namePastedFile);
       const { images, others } = partitionPasteFiles(named);
 
+      const notifyEnqueued = (
+        result: void | number | Promise<number>,
+        fallbackCount: number
+      ) => {
+        const emit = (count: void | number) => {
+          const effective = typeof count === "number" ? count : fallbackCount;
+          if (effective > 0) {
+            onNotify(
+              translate("enqueuedUploads", { count: effective }),
+              "success"
+            );
+          }
+        };
+        if (result && typeof (result as Promise<number>).then === "function") {
+          void (result as Promise<number>).then(emit);
+        } else {
+          emit(result as void | number);
+        }
+      };
+
       if (imageHostEnabled && images.length > 0) {
         if (alsoSaveImagesToCwd && enqueueToCwd) {
-          enqueueToCwd(images);
+          void enqueueToCwd(images);
         }
         void uploadPastedImagesToHost({
           files: images,
@@ -58,13 +78,11 @@ export function usePasteUpload(options: {
           onUploaded: onImageHosted,
         });
       } else if (images.length > 0 && enqueueToCwd) {
-        enqueueToCwd(images);
-        onNotify(translate("enqueuedUploads", { count: images.length }), "success");
+        notifyEnqueued(enqueueToCwd(images), images.length);
       }
 
       if (others.length > 0 && enqueueToCwd) {
-        enqueueToCwd(others);
-        onNotify(translate("enqueuedUploads", { count: others.length }), "success");
+        notifyEnqueued(enqueueToCwd(others), others.length);
       }
     };
     window.addEventListener("paste", onPaste);

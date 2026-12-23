@@ -35,6 +35,8 @@ interface MultipartState {
   key: string;
   uploadId: string;
   parts: Map<number, { etag: string; bytes: Uint8Array }>;
+  httpMetadata?: R2HTTPMetadata;
+  customMetadata?: Record<string, string>;
   finalized: boolean;
   aborted: boolean;
 }
@@ -462,18 +464,24 @@ export class InMemoryBucket {
     options?: R2MultipartOptions
   ): Promise<R2MultipartUpload> {
     const uploadId = randomHex(16);
+    const httpMetadata = normalizeHttpMetadata(options?.httpMetadata);
+    const customMetadata = options?.customMetadata
+      ? { ...options.customMetadata }
+      : undefined;
     this.multiparts.set(uploadId, {
       key,
       uploadId,
       parts: new Map(),
+      httpMetadata,
+      customMetadata,
       finalized: false,
       aborted: false,
     });
     return this.makeMultipartHandle(
       key,
       uploadId,
-      normalizeHttpMetadata(options?.httpMetadata),
-      options?.customMetadata
+      httpMetadata,
+      customMetadata
     );
   }
 
@@ -550,14 +558,16 @@ export class InMemoryBucket {
           bytes.set(chunk, offset);
           offset += chunk.length;
         }
+        const resolvedHttp = httpMetadata ?? state.httpMetadata;
+        const resolvedCustom = customMetadata ?? state.customMetadata;
         const stored: StoredObject = {
           key,
           bytes,
           uploaded: new Date(),
           etag: randomHex(16),
-          httpMetadata,
-          customMetadata: customMetadata
-            ? { ...customMetadata }
+          httpMetadata: resolvedHttp,
+          customMetadata: resolvedCustom
+            ? { ...resolvedCustom }
             : undefined,
         };
         this.objects.set(key, stored);

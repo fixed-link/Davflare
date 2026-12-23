@@ -4,7 +4,6 @@ import { strings, translate } from "./strings";
 import {
   collectFilesFromDataTransfer,
   copyPaste,
-  fetchPath,
 } from "./transfer";
 import { moveToTrash, restoreTrash } from "./trash";
 import { transferKeys } from "./useUploadInputs";
@@ -29,7 +28,7 @@ export interface FileOperationsDeps {
   setConfirmDelete: (keys: string[] | null) => void;
   setRenameTarget: (file: FileItem | null) => void;
   /** 向指定目录排入上传队列（拖拽外部文件时使用） */
-  enqueueToDir: (incoming: File[], dir: string, taken: Set<string>) => void;
+  enqueueToDir: (incoming: File[], dir: string) => void | number | Promise<number>;
 }
 
 /** 文件操作提交逻辑（重命名/删除/粘贴/移动/拖放），UI 状态由调用方持有 */
@@ -206,13 +205,7 @@ export function useFileOperations(deps: FileOperationsDeps) {
     const droppedFiles = await collectFilesFromDataTransfer(dataTransfer);
     if (!droppedFiles.length) return;
     const dest = `${folder.key.replace(/\/$/, "")}/`;
-    let taken: Set<string> = new Set();
-    try {
-      taken = new Set((await fetchPath(dest)).map((item) => item.name));
-    } catch {
-      taken = new Set();
-    }
-    enqueueToDir(droppedFiles, dest, taken);
+    await enqueueToDir(droppedFiles, dest);
   };
 
   return {

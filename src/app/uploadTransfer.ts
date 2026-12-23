@@ -430,14 +430,43 @@ export async function multipartUpload(
 
   uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
   const completeParams = new URLSearchParams({ uploadId });
+  const completeHeaders: Record<string, string> = {};
+  if (headers["If-None-Match"]) {
+    completeHeaders["If-None-Match"] = headers["If-None-Match"];
+  }
   const response = await authFetch(`/webdav/${encodeKey(key)}?${completeParams}`, {
     method: "POST",
+    ...(Object.keys(completeHeaders).length > 0 ? { headers: completeHeaders } : {}),
     body: JSON.stringify({ parts: uploadedParts }),
   });
   if (!response.ok) throw new Error(await response.text());
   return response;
 }
 
+
+const INTERNAL_SEGMENT = "_$flaredrive$";
+
+export function isUnsafeUploadKey(remoteKey: string, file?: File): boolean {
+  if (!remoteKey || remoteKey.endsWith("/") || remoteKey.includes("\\")) {
+    return true;
+  }
+  const rawRel = file ? file.webkitRelativePath || file.name : "";
+  if (rawRel.includes("\\")) return true;
+  const checkSegments = (path: string) => {
+    const segments = path.split("/");
+    return (
+      segments.some(
+        (seg) =>
+          !seg ||
+          seg === "." ||
+          seg === ".." ||
+          seg === INTERNAL_SEGMENT ||
+          /[\u0000-\u001f]/.test(seg)
+      )
+    );
+  };
+  return checkSegments(remoteKey) || (Boolean(rawRel) && checkSegments(rawRel.replace(/^\/+/, "")));
+}
 
 export async function processTransferTask({
   task,
@@ -452,6 +481,9 @@ export async function processTransferTask({
 }) {
   const { remoteKey, file } = task;
   if (task.type !== "upload" || !file) throw new Error("Invalid task");
+  if (isUnsafeUploadKey(remoteKey, file)) {
+    throw new Error(translate("invalidUploadPath"));
+  }
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   let thumbnailDigest = null;
 
@@ -481,8 +513,9 @@ export async function processTransferTask({
     }
   }
 
-  const headers: { "fd-thumbnail"?: string } = {};
+  const headers: Record<string, string> = {};
   if (thumbnailDigest) headers["fd-thumbnail"] = thumbnailDigest;
+  if (task.noOverwrite) headers["If-None-Match"] = "*";
   if (file.size >= SIZE_LIMIT) {
     return await multipartUpload(remoteKey, file, {
       headers,
