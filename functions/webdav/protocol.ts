@@ -1,6 +1,13 @@
 import { storageContext } from "../_storage";
 // WebDAV 方法实现与请求分发；工具层在 davUtil/davXml/davLock，类型在 davTypes。
-import { utf8ToBase64 } from "../api/_apikey";
+import {
+  canPruneFolderMarker,
+  deleteTrailingSlashMarker,
+  hasProperDescendant,
+  preserveEmptyParentFolder,
+  pruneRedundantFolderMarkers,
+  utf8ToBase64,
+} from "../api/_apikey";
 import { applyStoredContentHardening, withUtf8Charset } from "../_contentType";
 import { acceptListingLang, renderListingPage, type ListingEntry } from "./listingPage";
 import {
@@ -365,6 +372,9 @@ async function handlePut({
   if (thumbnail && previousThumbnail !== thumbnail) {
     await releaseThumbnailRef(bucket, previousThumbnail, path);
   }
+  if (!path.startsWith(INTERNAL_PREFIX)) {
+    await pruneRedundantFolderMarkers(bucket, path);
+  }
 
   // Return ETag on create/update so clients can If-Match on the next write
   // (201 previously omitted it, leaving extension snapshotsEtag null — #112).
@@ -414,6 +424,7 @@ async function handleMkcol({
     },
     customMetadata: { resourcetype: "<collection />" },
   });
+  await pruneRedundantFolderMarkers(bucket, path);
   return createdResponse(path, true);
 }
 
@@ -449,11 +460,13 @@ async function handleDelete({
     if (resource !== null) {
       await bucket.delete(path);
     }
+    await deleteTrailingSlashMarker(bucket, path);
   } else {
     const digest = resource?.customMetadata?.thumbnail;
     await bucket.delete(path);
     await releaseThumbnailRef(bucket, digest, path);
   }
+  await preserveEmptyParentFolder(bucket, path);
   return new Response(null, { status: 204 });
 }
 
@@ -618,9 +631,13 @@ async function handleProppatch({
     return lockResponse;
   }
 
-  const object = await bucket.head(path);
+  let object = await bucket.head(path);
+  let virtualCollection = false;
   if (object === null) {
-    return new Response("Not Found", { status: 404 });
+    if (!(await isCollectionPath(bucket, path))) {
+      return new Response("Not Found", { status: 404 });
+    }
+    virtualCollection = true;
   }
 
   const parsedRequest = parseProppatchRequest(await request.text());
@@ -628,7 +645,9 @@ async function handleProppatch({
     return new Response("Bad Request", { status: 400 });
   }
 
-  const customMetadata = getPreservedCustomMetadata(object.customMetadata);
+  const customMetadata = virtualCollection
+    ? { resourcetype: "<collection />" }
+    : getPreservedCustomMetadata(object!.customMetadata);
   const successfulSetProperties: DeadProperty[] = [];
   const failedSetProperties: DeadProperty[] = [];
   const successfulRemoveProperties: DeadProperty[] = [];
@@ -660,14 +679,41 @@ async function handleProppatch({
   const hasFailures =
     failedSetProperties.length > 0 || failedRemoveProperties.length > 0;
   if (!hasFailures) {
-    const source = await bucket.get(object.key);
-    if (source === null) {
-      return new Response("Not Found", { status: 404 });
+    if (virtualCollection) {
+      const hasCustomDead = Object.keys(customMetadata).some(
+        (k) => k !== "resourcetype"
+      );
+      if (hasCustomDead) {
+        await bucket.put(path, new Uint8Array(), {
+          httpMetadata: { contentType: "application/x-directory" },
+          customMetadata,
+        });
+      }
+    } else {
+      const source = await bucket.get(object!.key);
+      if (source === null) {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (
+        isCollectionObject(object) &&
+        canPruneFolderMarker({ ...object, customMetadata }) &&
+        (await isCollectionPath(bucket, path))
+      ) {
+        if (await hasProperDescendant(bucket, path)) {
+          await bucket.delete(object!.key);
+        } else {
+          await bucket.put(object!.key, source.body, {
+            httpMetadata: object!.httpMetadata,
+            customMetadata,
+          });
+        }
+      } else {
+        await bucket.put(object!.key, source.body, {
+          httpMetadata: object!.httpMetadata,
+          customMetadata,
+        });
+      }
     }
-    await bucket.put(object.key, source.body, {
-      httpMetadata: object.httpMetadata,
-      customMetadata,
-    });
   }
 
   const propstats = new Map<string, string[]>();
@@ -693,11 +739,12 @@ async function handleProppatch({
     appendPropstat(property, "HTTP/1.1 403 Forbidden");
   }
 
-  const isCollection = isCollectionObject(object);
+  const isCollection = virtualCollection || isCollectionObject(object);
+  const resourceKey = object?.key ?? path;
   let responseXML = `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
   <d:response>
-    <d:href>${escapeXml(getResourceHref(object.key, isCollection))}</d:href>`;
+    <d:href>${escapeXml(getResourceHref(resourceKey, isCollection))}</d:href>`;
   for (const [status, propNames] of propstats) {
     responseXML += `
     <d:propstat>
@@ -824,10 +871,27 @@ async function handleCopy({
       }
       case "infinity": {
         const prefix = `${path}/`;
-        const promises = [putObject(path, destination)];
+        const descendants: DavObject[] = [];
         for await (const object of listAll(bucket, prefix, true)) {
+          descendants.push(object);
+        }
+        const promises: Promise<void>[] = [];
+        const slashRoot = await bucket.head(`${path}/`);
+        const rootHead =
+          (await bucket.head(path)) ??
+          (slashRoot && isCollectionObject(slashRoot) ? slashRoot : null);
+        if (descendants.length === 0 || (rootHead !== null && !canPruneFolderMarker(rootHead))) {
+          promises.push(putObject(rootHead?.key ?? path, destination));
+        }
+        for (const object of descendants) {
+          const rawKey = object.sourceKey ?? object.key;
+          const hasChild = descendants.some((d) => d.key.startsWith(`${object.key}/`));
+          if (hasChild && object.isCollection) {
+            const subHead = await bucket.head(rawKey);
+            if (subHead === null || canPruneFolderMarker(subHead)) continue;
+          }
           const target = `${destination}/${object.key.slice(prefix.length)}`;
-          promises.push(putObject(object.key, target.replace(/\/$/, "")));
+          promises.push(putObject(rawKey, target.replace(/\/$/, "")));
         }
         await Promise.all(promises);
         break;
@@ -838,6 +902,7 @@ async function handleCopy({
   } else {
     await putObject(path, destination);
   }
+  await pruneRedundantFolderMarkers(bucket, destination);
 
   return destinationExists
     ? new Response(null, { status: 204 })
@@ -945,10 +1010,11 @@ async function handleMove({
   }
 
   const moveObject = async (object: R2Object | DavObject) => {
+    const rawKey = (object as DavObject).sourceKey ?? object.key;
     const target = object.key === path
       ? destination
       : `${destination}/${object.key.slice(`${path}/`.length)}`;
-    const source = await bucket.get(object.key);
+    const source = await bucket.get(rawKey);
     if (source === null) {
       if (isCollectionObject(object)) {
         await bucket.put(target, new Uint8Array(), {
@@ -964,8 +1030,8 @@ async function handleMove({
         httpMetadata: source.httpMetadata,
         customMetadata: getPreservedCustomMetadata(source.customMetadata),
       });
-      await bucket.delete(object.key);
-      await releaseThumbnailRef(bucket, digest, object.key);
+      await bucket.delete(rawKey);
+      await releaseThumbnailRef(bucket, digest, rawKey);
     }
   };
 
@@ -974,14 +1040,61 @@ async function handleMove({
     if (depth !== "infinity") {
       return new Response("Bad Request", { status: 400 });
     }
-    const promises = [moveObject({ ...resource, isCollection: true } as DavObject)];
+    const descendants: DavObject[] = [];
     for await (const object of listAll(bucket, `${path}/`, true)) {
+      descendants.push(object);
+    }
+    const promises: Promise<void>[] = [];
+    const exactRoot = await bucket.head(path);
+    const slashRoot = await bucket.head(`${path}/`);
+    const rootHead =
+      exactRoot ?? (slashRoot && isCollectionObject(slashRoot) ? slashRoot : null);
+    if (descendants.length === 0 || (rootHead !== null && !canPruneFolderMarker(rootHead))) {
+      promises.push(
+        moveObject({
+          ...resource,
+          key: path,
+          sourceKey: rootHead?.key ?? path,
+          isCollection: true,
+        } as DavObject)
+      );
+      if (exactRoot !== null && rootHead?.key !== path) {
+        promises.push(bucket.delete(path));
+      }
+    } else if (exactRoot !== null) {
+      promises.push(bucket.delete(path));
+    }
+    for (const object of descendants) {
+      const rawKey = object.sourceKey ?? object.key;
+      const hasChild = descendants.some((d) => d.key.startsWith(`${object.key}/`));
+      if (object.isCollection) {
+        if (hasChild) {
+          const subHead = await bucket.head(rawKey);
+          if (subHead === null) continue;
+          if (canPruneFolderMarker(subHead)) {
+            promises.push(bucket.delete(rawKey));
+            promises.push(deleteTrailingSlashMarker(bucket, object.key));
+            continue;
+          }
+        }
+        promises.push(
+          moveObject(object).then(async () => {
+            if (rawKey !== `${object.key}/`) {
+              await deleteTrailingSlashMarker(bucket, object.key);
+            }
+          })
+        );
+        continue;
+      }
       promises.push(moveObject(object));
     }
     await Promise.all(promises);
+    await deleteTrailingSlashMarker(bucket, path);
   } else {
     await moveObject(resource as R2Object | DavObject);
   }
+  await pruneRedundantFolderMarkers(bucket, destination);
+  await preserveEmptyParentFolder(bucket, path);
 
   return destinationExists
     ? new Response(null, { status: 204 })
@@ -1274,6 +1387,9 @@ async function handlePostCompleteMultipart({
     const nextThumbnail = object.customMetadata?.thumbnail;
     if (previousThumbnail && previousThumbnail !== nextThumbnail) {
       await releaseThumbnailRef(bucket, previousThumbnail, path);
+    }
+    if (!path.startsWith(INTERNAL_PREFIX)) {
+      await pruneRedundantFolderMarkers(bucket, path);
     }
     return new Response(null, {
       headers: { etag: object.httpEtag },

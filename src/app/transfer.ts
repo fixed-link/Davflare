@@ -164,15 +164,19 @@ export async function searchFiles(
     nextCursor?: string;
   };
   return {
-    items: data.items.map((item) => ({
-      key: item.key,
-      name: basename(item.key),
-      isDir: item.contentType === "application/x-directory",
-      size: item.size,
-      uploaded: item.uploaded,
-      contentType: item.contentType || "",
-      thumbnail: item.thumbnail || undefined,
-    })),
+    items: data.items.map((item) => {
+      const isDir =
+        Boolean(item.isDir) || item.contentType === "application/x-directory";
+      return {
+        key: item.key,
+        name: basename(item.key),
+        isDir,
+        size: isDir ? 0 : item.size,
+        uploaded: item.uploaded,
+        contentType: item.contentType || (isDir ? "application/x-directory" : ""),
+        thumbnail: item.thumbnail || undefined,
+      };
+    }),
     hasMore: data.hasMore,
     nextCursor: data.nextCursor,
   };

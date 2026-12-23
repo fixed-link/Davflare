@@ -2,7 +2,6 @@ import { storageContext } from "../_storage";
 import {
   authorizeApiKey,
   copyThenDelete,
-  ensureFolderMarkers,
   isCollectionObject,
   isInternalKey,
   isPrefixOnlyFolder,
@@ -93,11 +92,6 @@ export const onRequestPost: PagesFunction<RenameEnv> = async (context) => {
       return textResponse("目标已存在且为目录", 409);
     }
 
-    const slash = input.to.lastIndexOf("/");
-    if (slash > 0) {
-      await ensureFolderMarkers(env.BUCKET, input.to.slice(0, slash + 1));
-    }
-
     const copied = await copyThenDelete(env.BUCKET, input.from, input.to);
     if (copied) return copied;
 
@@ -116,11 +110,6 @@ export const onRequestPost: PagesFunction<RenameEnv> = async (context) => {
   if (destHead !== null || (await isPrefixOnlyFolder(env.BUCKET, input.to))) {
     return textResponse("目标目录已存在", 409);
   }
-  const slash = input.to.lastIndexOf("/");
-  if (slash > 0) {
-    await ensureFolderMarkers(env.BUCKET, input.to.slice(0, slash + 1));
-  }
-
   const moved = await moveDirectory(env.BUCKET, input.from, input.to);
   if (moved) return moved;
 

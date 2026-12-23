@@ -1,4 +1,4 @@
-import { isCollectionObject } from "./api/_apikey";
+import { isCollectionObject, isPrefixOnlyFolder } from "./api/_apikey";
 import { snapshot } from "./_history";
 
 export const STORAGE_KEY = "_$flaredrive$/storage.json";
@@ -278,7 +278,11 @@ export function withStorageQuota(
         let previous: R2Object | null;
         try {
           previous = await bucket.head(key);
-          if (source && isCollectionObject(previous)) {
+          if (
+            source &&
+            (isCollectionObject(previous) ||
+              (previous === null && (await isPrefixOnlyFolder(bucket, key))))
+          ) {
             throw new StorageError(409, "Cannot restore over a folder");
           }
           await reserve(id, Math.max(0, size - (previous?.size || 0)));

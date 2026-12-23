@@ -2,11 +2,11 @@ import { storageContext } from "../_storage";
 import {
   authorizeApiKey,
   decodeRawPath,
-  ensureFolderMarkers,
   isCollectionObject,
   isInternalKey,
   isPrefixOnlyFolder,
   jsonResponse,
+  pruneRedundantFolderMarkers,
   splitSafeParts,
   textResponse,
   touchLastUsed,
@@ -68,12 +68,11 @@ export const onRequestPost: PagesFunction<MkdirEnv> = async (context) => {
     return jsonResponse({ key, created: false, existed: "prefix" }, 200);
   }
 
-  const slash = key.lastIndexOf("/");
-  await ensureFolderMarkers(env.BUCKET, slash >= 0 ? key.slice(0, slash) : "");
   await env.BUCKET.put(key, new Uint8Array(), {
     httpMetadata: { contentType: "application/x-directory" },
     customMetadata: { resourcetype: "<collection />" },
   });
+  await pruneRedundantFolderMarkers(env.BUCKET, key);
   await touchLastUsed(env.BUCKET, auth);
 
   return jsonResponse({ key, created: true }, 201);

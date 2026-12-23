@@ -29,7 +29,7 @@ import {
   safeCollectContentType,
   sanitizeCollectName,
 } from "./_collect";
-import { isInternalKey } from "./api/_apikey";
+import { isInternalKey, pruneRedundantFolderMarkers } from "./api/_apikey";
 
 export type CollectErrorCode =
   | "not_found"
@@ -296,7 +296,10 @@ export async function placeCollectedObject(
         httpMetadata: { contentType },
         onlyIf: { etagDoesNotMatch: "*" },
       });
-      if (written !== null) return key;
+      if (written !== null) {
+        await pruneRedundantFolderMarkers(bucket, key);
+        return key;
+      }
     } catch {
       // 非法键（超长等）或 R2 临时错误：交给调用方回滚预占的额度，不让异常变成 500
       await cancelBody(source);

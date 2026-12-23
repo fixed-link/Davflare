@@ -1,4 +1,5 @@
 import { loadFeatureFlags } from "../_flags";
+import { storageBucket } from "../_storage";
 
 export const KEYS_PREFIX = "_$flaredrive$/apikeys/";
 export const INTERNAL_PREFIX = "_$flaredrive$/";
@@ -234,13 +235,135 @@ export function isInternalKey(key: string) {
 }
 
 export function isCollectionObject(
-  object: { httpMetadata?: R2HTTPMetadata; customMetadata?: Record<string, string> } | null
+  object:
+    | {
+        key?: string;
+        size?: number;
+        httpMetadata?: R2HTTPMetadata;
+        customMetadata?: Record<string, string>;
+      }
+    | null
+    | undefined
 ) {
   if (!object) return false;
   return (
     object.customMetadata?.resourcetype === "<collection />" ||
-    object.httpMetadata?.contentType === "application/x-directory"
+    object.httpMetadata?.contentType === "application/x-directory" ||
+    (typeof object.key === "string" &&
+      object.key.endsWith("/") &&
+      (object.size ?? 0) === 0)
   );
+}
+
+/** 纯空目录 0B 占位对象（不含 WebDAV 锁或自定义 dead property），有子项后即可安全移除。 */
+export function canPruneFolderMarker(
+  object:
+    | {
+        key?: string;
+        size?: number;
+        httpMetadata?: R2HTTPMetadata;
+        customMetadata?: Record<string, string>;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!object || (object.size ?? 0) !== 0 || !isCollectionObject(object)) {
+    return false;
+  }
+  return Object.keys(object.customMetadata ?? {}).every(
+    (key) => key === "resourcetype"
+  );
+}
+
+/** 判断目录前缀下是否存在除 `${dirKey}/` 自标记以外的真实子孙对象。 */
+export async function hasProperDescendant(
+  bucket: R2Bucket,
+  dirKey: string
+): Promise<boolean> {
+  const prefix = `${dirKey.replace(/\/+$/, "")}/`;
+  if (prefix === "/") return false;
+  const listing = await bucket.list({ prefix, limit: 2 });
+  return listing.objects.some((object) => object.key !== prefix);
+}
+
+/** 仅当 `${dirKey}/` 为 0B 目录占位对象时经底层存储桶清理，避免无意义触发配额锁。 */
+export async function deleteTrailingSlashMarker(
+  bucket: R2Bucket,
+  dirKey: string,
+  options?: { onlyPrunable?: boolean }
+): Promise<void> {
+  const clean = dirKey.replace(/\/+$/, "");
+  if (!clean || isInternalKey(clean)) return;
+  const slashKey = `${clean}/`;
+  const raw = storageBucket(bucket);
+  const head = await raw.head(slashKey);
+  if (!head) return;
+  if (options?.onlyPrunable ? !canPruneFolderMarker(head) : !isCollectionObject(head)) {
+    return;
+  }
+  await raw.delete(slashKey);
+}
+
+/** 子对象写入成功后，清理祖先路径上冗余的同名 0B 目录占位对象，避免与目录前缀并存。 */
+export async function pruneRedundantFolderMarkers(
+  bucket: R2Bucket,
+  childKey: string
+): Promise<void> {
+  const trimmed = childKey.replace(/\/+$/, "");
+  if (!trimmed || isInternalKey(trimmed)) return;
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length <= 1) return;
+  const raw = storageBucket(bucket);
+  let current = "";
+  for (let i = 0; i < parts.length - 1; i++) {
+    current = current ? `${current}/${parts[i]}` : parts[i];
+    if (isInternalKey(current)) continue;
+    try {
+      const slashKey = `${current}/`;
+      const [head, slashHead] = await Promise.all([
+        raw.head(current),
+        raw.head(slashKey),
+      ]);
+      const prunableHead = canPruneFolderMarker(head);
+      const prunableSlash = canPruneFolderMarker(slashHead);
+      if (!prunableHead && !prunableSlash) continue;
+      if (await hasProperDescendant(raw, current)) {
+        if (prunableHead) await raw.delete(current);
+        if (prunableSlash) await raw.delete(slashKey);
+      } else if (head !== null && isCollectionObject(head) && prunableSlash) {
+        // 并发删除导致目录重新变空时保留主标记 current，仅去重多余的尾斜杠标记
+        await raw.delete(slashKey);
+      }
+    } catch {
+      // 占位清理失败不阻塞主写入
+    }
+  }
+}
+
+/** 子项删除或迁出后，若父目录已无任何剩余子对象，自动回填 0B 空目录标记防止父目录消失。 */
+export async function preserveEmptyParentFolder(
+  bucket: R2Bucket,
+  removedKey: string
+): Promise<void> {
+  const trimmed = removedKey.replace(/\/+$/, "");
+  if (!trimmed || isInternalKey(trimmed)) return;
+  const slash = trimmed.lastIndexOf("/");
+  if (slash <= 0) return;
+  const parent = trimmed.slice(0, slash);
+  if (!parent || isInternalKey(parent)) return;
+  const raw = storageBucket(bucket);
+  try {
+    if ((await raw.head(parent)) !== null) return;
+    if ((await raw.head(`${parent}/`)) !== null) return;
+    if (await isPrefixOnlyFolder(raw, parent)) return;
+    await raw.put(parent, new Uint8Array(), {
+      onlyIf: { etagDoesNotMatch: "*" },
+      httpMetadata: { contentType: "application/x-directory" },
+      customMetadata: { resourcetype: "<collection />" },
+    });
+  } catch {
+    // 空父目录保活失败不阻塞主删除
+  }
 }
 
 /**
@@ -336,7 +459,7 @@ export async function resolveAsDirectory(
   return isPrefixOnlyFolder(bucket, key);
 }
 
-// 目录整体移动：先复制后代到新前缀，再删源，最后搬目录标记
+// 目录整体移动：先复制非冗余后代到新前缀，再删源；仅空目录或带自定义属性时保留目录标记
 export async function moveDirectory(
   bucket: R2Bucket,
   from: string,
@@ -345,36 +468,67 @@ export async function moveDirectory(
   const descendants = await listDescendants(bucket, from);
   if (descendants instanceof Response) return descendants;
 
+  const marker =
+    (await bucket.get(from)) ??
+    (await (async () => {
+      const slashMarker = await bucket.get(`${from}/`);
+      return slashMarker && isCollectionObject(slashMarker) ? slashMarker : null;
+    })());
+
+  const allDescKeys = descendants.objects.map((obj) =>
+    obj.key.replace(/\/+$/, "")
+  );
+  let movedChildren = 0;
   for (const object of descendants.objects) {
-    const target = `${to}/${object.key.slice(from.length + 1)}`;
+    if (object.key === `${from}/` && isCollectionObject(object)) {
+      continue;
+    }
+    const normKey = object.key.replace(/\/+$/, "");
+    const hasChild = allDescKeys.some((k) => k.startsWith(`${normKey}/`));
+    if (hasChild && canPruneFolderMarker(object)) {
+      continue;
+    }
+    const rel = normKey.slice(from.length + 1);
+    if (!rel) continue;
+    const target = `${to}/${rel}`;
     const body = await bucket.get(object.key);
     if (body === null) continue;
     await bucket.put(target, body.body, {
       httpMetadata: body.httpMetadata,
       customMetadata: body.customMetadata,
     });
+    movedChildren += 1;
   }
   for (const object of descendants.objects) {
+    if (object.key === `${from}/` && !isCollectionObject(object)) {
+      continue;
+    }
     await bucket.delete(object.key);
   }
 
-  const marker = await bucket.get(from);
   if (marker !== null) {
-    await bucket.put(to, marker.body, {
-      httpMetadata: marker.httpMetadata,
-      customMetadata: marker.customMetadata,
-    });
-    await bucket.delete(from);
-  } else {
+    if (movedChildren === 0 || !canPruneFolderMarker(marker)) {
+      await bucket.put(to, marker.body, {
+        httpMetadata: marker.httpMetadata,
+        customMetadata: marker.customMetadata,
+      });
+    }
+    if (marker.key === from) {
+      await bucket.delete(from);
+    }
+  } else if (movedChildren === 0) {
     await bucket.put(to, new Uint8Array(), {
       httpMetadata: { contentType: "application/x-directory" },
       customMetadata: { resourcetype: "<collection />" },
     });
   }
+  await deleteTrailingSlashMarker(bucket, from);
+  await pruneRedundantFolderMarkers(bucket, to);
+  await preserveEmptyParentFolder(bucket, from);
   return null;
 }
 
-// 目录整体删除（递归硬删）：先删后代，再删目录标记
+// 目录整体删除（递归硬删）：先删后代，再删目录标记，并保活变空的父目录
 export async function deleteDirectory(
   bucket: R2Bucket,
   dirKey: string
@@ -384,7 +538,12 @@ export async function deleteDirectory(
   for (const object of descendants.objects) {
     await bucket.delete(object.key);
   }
-  await bucket.delete(dirKey);
+  const head = await bucket.head(dirKey);
+  if (head !== null) {
+    await bucket.delete(dirKey);
+  }
+  await deleteTrailingSlashMarker(bucket, dirKey);
+  await preserveEmptyParentFolder(bucket, dirKey);
   return null;
 }
 
@@ -466,6 +625,7 @@ export async function copyObject(
     httpMetadata: options?.httpMetadata ?? source.httpMetadata,
     customMetadata: source.customMetadata,
   });
+  await pruneRedundantFolderMarkers(bucket, to);
   return null;
 }
 
@@ -477,5 +637,6 @@ export async function copyThenDelete(
   const error = await copyObject(bucket, from, to, { overwrite: true });
   if (error) return error;
   await bucket.delete(from);
+  await preserveEmptyParentFolder(bucket, from);
   return null;
 }

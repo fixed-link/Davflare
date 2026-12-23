@@ -442,8 +442,13 @@ async function directoryEntries(bucket: R2Bucket, request: Request, token: strin
   const entries = new Map<string, { directory: boolean; size: number }>();
   for (const folder of listing.delimitedPrefixes) entries.set(folder.slice(prefix.length).replace(/\/$/, ""), { directory: true, size: 0 });
   for (const object of listing.objects) {
-    const name = object.key.slice(prefix.length);
-    if (name) entries.set(name, { directory: entries.get(name)?.directory || isCollectionObject(object), size: object.size });
+    const isDir = isCollectionObject(object);
+    const cleanKey = isDir ? object.key.replace(/\/+$/, "") : object.key;
+    const name = cleanKey.slice(prefix.length);
+    if (!name || name.includes("/")) continue;
+    const existing = entries.get(name);
+    if (existing && !existing.directory && isDir) continue;
+    entries.set(name, { directory: isDir, size: isDir ? 0 : object.size });
   }
   const rows = [...entries].filter(([name]) => !isInternalKey(name) && name !== "." && name !== "..").sort(([first, left], [second, right]) =>
     Number(right.directory) - Number(left.directory) || first.localeCompare(second)).map(([name, entry]) => {

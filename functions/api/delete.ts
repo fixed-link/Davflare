@@ -7,6 +7,7 @@ import {
   isTruthyParam,
   jsonResponse,
   normalizeDirKey,
+  preserveEmptyParentFolder,
   resolveAsDirectory,
   textResponse,
   touchLastUsed,
@@ -53,6 +54,7 @@ export const onRequestDelete: PagesFunction<DeleteEnv> = async (context) => {
 
   if (head !== null && !isDir) {
     await env.BUCKET.delete(key);
+    await preserveEmptyParentFolder(env.BUCKET, key);
     await touchLastUsed(env.BUCKET, auth);
     return jsonResponse({ key, deleted: true });
   }

@@ -936,8 +936,15 @@ describe("webdav MOVE", () => {
     expect(bucket.has("docs/a.txt")).toBe(false);
     expect(bucket.rawText("archive/a.txt")).toBe("A");
     expect(bucket.rawText("archive/sub/b.txt")).toBe("B");
-    const marker = await bucket.asBucket().head("archive");
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
+    // 非空目录移动后不留同名 0B 目录对象，PROPFIND 仍按集合识别
+    expect(await bucket.asBucket().head("archive")).toBeNull();
+    expect(await bucket.asBucket().head("archive/sub")).toBeNull();
+    const prop = await call(
+      req("/webdav/archive", "PROPFIND", { Authorization: AUTH, Depth: "0" }),
+      makeEnv(bucket)
+    );
+    expect(prop.status).toBe(207);
+    expect(await prop.text()).toContain("collection");
   });
 
   test("overwrite default replaces existing destination with 204", async () => {
@@ -1647,5 +1654,141 @@ describe("webdav POST multipart (uploads/complete)", () => {
     expect(
       await bucket.asBucket().head(`_$flaredrive$/thumbnails/${oldThumb}.png`)
     ).toBeNull();
+  });
+
+  test("MKCOL + PUT prunes redundant 0B folder marker and deleting last child preserves empty folder", async () => {
+    const bucket = new InMemoryBucket();
+    const env = makeEnv(bucket);
+
+    // 1) 新建空目录 docs → 仅空目录阶段存在 1 个占位对象
+    const mk = await call(
+      req("/webdav/docs", "MKCOL", { Authorization: AUTH }),
+      env
+    );
+    expect(mk.status).toBe(201);
+    expect(await bucket.asBucket().head("docs")).not.toBeNull();
+
+    // 2) 上传 docs/a.txt → 冗余同名 0B 对象 docs 自动清除，仅存 docs/a.txt
+    const put = await call(
+      req("/webdav/docs/a.txt", "PUT", { Authorization: AUTH }, "hello"),
+      env
+    );
+    expect(put.status).toBe(201);
+    expect(await bucket.asBucket().head("docs")).toBeNull();
+    expect(bucket.rawText("docs/a.txt")).toBe("hello");
+
+    // PROPFIND 仍能把 docs 识别为集合目录
+    const prop = await call(
+      req("/webdav/docs", "PROPFIND", { Authorization: AUTH, Depth: "0" }),
+      env
+    );
+    expect(prop.status).toBe(207);
+    expect(await prop.text()).toContain("collection");
+
+    // 3) 删除唯一子文件 docs/a.txt → 空目录 docs 自动保活不消失
+    const delChild = await call(
+      req("/webdav/docs/a.txt", "DELETE", { Authorization: AUTH }),
+      env
+    );
+    expect(delChild.status).toBe(204);
+    expect(await bucket.asBucket().head("docs")).not.toBeNull();
+
+    // 4) 删除空目录 docs 本身 → 完全清除
+    const delDir = await call(
+      req("/webdav/docs", "DELETE", { Authorization: AUTH }),
+      env
+    );
+    expect(delDir.status).toBe(204);
+    expect(await bucket.asBucket().head("docs")).toBeNull();
+  });
+
+  test("COPY/MOVE cleans S3 trailing-slash subfolder markers, preserves dead props, and ignores non-0B slash keys", async () => {
+    const bucket = new InMemoryBucket();
+    const env = makeEnv(bucket);
+    bucket.seed([
+      {
+        key: "src/",
+        body: "",
+        customMetadata: {
+          resourcetype: "<collection />",
+          "prop%3Aurn%3Ax%3Atag": "%3Ctag%20xmlns%3D%22urn%3Ax%22%3Eroot%3C%2Ftag%3E",
+        },
+      },
+      {
+        key: "src/empty/",
+        body: "",
+        customMetadata: {
+          resourcetype: "<collection />",
+          "prop%3Aurn%3Ax%3Atag": "%3Ctag%20xmlns%3D%22urn%3Ax%22%3Eempty%3C%2Ftag%3E",
+        },
+      },
+      { key: "src/sub", body: "", httpMetadata: { contentType: "application/x-directory" } },
+      { key: "src/sub/", body: "" },
+      { key: "src/sub/item.txt", body: "data" },
+      { key: "weird/", body: "non-zero-payload", contentType: "application/octet-stream" },
+    ]);
+
+    // 非 0B 的尾斜杠对象在全量递归枚举（无 delimiter）中不应被误判为 0B 目录占位
+    const weirdProp = await call(
+      req("/webdav/", "PROPFIND", { Authorization: AUTH, Depth: "infinity" }),
+      env
+    );
+    expect(weirdProp.status).toBe(207);
+    expect(await weirdProp.text()).toContain("<d:getcontentlength>16</d:getcontentlength>");
+
+    // COPY src → copied：保留根与空子目录自定义属性，剥离冗余的 src/sub 占位
+    const copyRes = await call(
+      req("/webdav/src", "COPY", {
+        Authorization: AUTH,
+        Destination: "/webdav/copied",
+      }),
+      env
+    );
+    expect(copyRes.status).toBe(201);
+    expect((await bucket.asBucket().head("copied"))?.customMetadata?.["prop%3Aurn%3Ax%3Atag"]).toBeDefined();
+    expect((await bucket.asBucket().head("copied/empty"))?.customMetadata?.["prop%3Aurn%3Ax%3Atag"]).toBeDefined();
+    expect(await bucket.asBucket().head("copied/sub")).toBeNull();
+    expect(bucket.rawText("copied/sub/item.txt")).toBe("data");
+
+    // MOVE src → moved：源下 src/、src/empty/、src/sub、src/sub/ 全部清零，无残留孤儿尾斜杠键
+    const moveRes = await call(
+      req("/webdav/src", "MOVE", {
+        Authorization: AUTH,
+        Destination: "/webdav/moved",
+      }),
+      env
+    );
+    expect(moveRes.status).toBe(201);
+    expect(await bucket.asBucket().head("src")).toBeNull();
+    expect(await bucket.asBucket().head("src/")).toBeNull();
+    expect(await bucket.asBucket().head("src/empty/")).toBeNull();
+    expect(await bucket.asBucket().head("src/sub")).toBeNull();
+    expect(await bucket.asBucket().head("src/sub/")).toBeNull();
+    expect((await bucket.asBucket().head("moved/empty"))?.customMetadata?.["prop%3Aurn%3Ax%3Atag"]).toBeDefined();
+    expect(await bucket.asBucket().head("moved/sub")).toBeNull();
+    expect(bucket.rawText("moved/sub/item.txt")).toBe("data");
+
+    // PROPPATCH 虚拟目录 moved/sub：写入自定义属性时落盘占位，移除最后一个自定义属性后自动回收占位
+    const setXml = `<?xml version="1.0" encoding="utf-8"?>
+      <d:propertyupdate xmlns:d="DAV:" xmlns:x="urn:x">
+        <d:set><d:prop><x:note>hi</x:note></d:prop></d:set>
+      </d:propertyupdate>`;
+    const patchSet = await call(
+      req("/webdav/moved/sub", "PROPPATCH", { Authorization: AUTH }, setXml),
+      env
+    );
+    expect(patchSet.status).toBe(207);
+    expect(await bucket.asBucket().head("moved/sub")).not.toBeNull();
+
+    const rmXml = `<?xml version="1.0" encoding="utf-8"?>
+      <d:propertyupdate xmlns:d="DAV:" xmlns:x="urn:x">
+        <d:remove><d:prop><x:note/></d:prop></d:remove>
+      </d:propertyupdate>`;
+    const patchRm = await call(
+      req("/webdav/moved/sub", "PROPPATCH", { Authorization: AUTH }, rmXml),
+      env
+    );
+    expect(patchRm.status).toBe(207);
+    expect(await bucket.asBucket().head("moved/sub")).toBeNull();
   });
 });

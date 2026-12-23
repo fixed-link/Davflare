@@ -200,6 +200,24 @@ describe("list 目录折叠与排序", () => {
     expect(body.items.map((item) => item.key)).toEqual(["docs/deep.txt"]);
     expect(body.items[0].name).toBe("deep.txt");
   });
+
+  test("真实文件与同名尾斜杠占位并存时不被覆盖为目录；S3 0B 尾斜杠目录正常归一化", async () => {
+    const bucket = new InMemoryBucket();
+    await seedApiKey(bucket);
+    bucket.seed([
+      { key: "collide", body: "HELLO", contentType: "text/plain" },
+      { key: "collide/", body: "", contentType: "application/octet-stream" },
+      { key: "s3folder/", body: "", contentType: "application/octet-stream" },
+    ]);
+
+    const response = await listJson(bucket, "/api/list");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { items: ApiItem[] };
+    expect(body.items).toEqual([
+      expect.objectContaining({ key: "s3folder", name: "s3folder", isDir: true, size: 0 }),
+      expect.objectContaining({ key: "collide", name: "collide", isDir: false, size: 5 }),
+    ]);
+  });
 });
 
 describe("list 分页（limit + cursor 单页透传）", () => {

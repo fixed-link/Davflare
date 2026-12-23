@@ -13,6 +13,7 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
   });
   const totals = { trash: 0, images: 0, internal: 0 };
   const items = [];
+  const seenKeys = new Set<string>();
   for (const o of page.objects) {
     if (o.key === STORAGE_KEY) continue;
     if (isInternalKey(o.key)) {
@@ -23,14 +24,20 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
           : "internal";
       totals[group] += o.size;
     } else {
+      const isDir = isCollectionObject(o);
+      const key = isDir ? o.key.replace(/\/+$/, "") : o.key;
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
       items.push({
-        key: o.key,
-        name: o.key.split("/").pop(),
-        isDir: isCollectionObject(o),
-        size: o.size,
+        key,
+        name: key.split("/").pop(),
+        isDir,
+        size: isDir ? 0 : o.size,
         uploaded: o.uploaded,
-        contentType: o.httpMetadata?.contentType || "",
-        etag: o.etag,
+        contentType: isDir
+          ? "application/x-directory"
+          : o.httpMetadata?.contentType || "",
+        etag: isDir ? "" : o.etag,
       });
     }
   }

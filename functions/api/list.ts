@@ -66,12 +66,16 @@ function collectPage(
 ) {
   for (const object of listing.objects) {
     if (isInternalKey(object.key)) continue;
-    const name = object.key.slice(folder.length);
-    if (!name || name.includes("/")) continue;
     const isDir = isCollectionObject(object);
+    const normalizedKey = isDir ? object.key.replace(/\/+$/, "") : object.key;
+    if (!normalizedKey || `${normalizedKey}/` === folder) continue;
+    const name = normalizedKey.slice(folder.length);
+    if (!name || name.includes("/")) continue;
+    const existing = itemsByKey.get(normalizedKey);
+    if (existing) continue;
     const uploaded = fileUploaded(object);
     const item: ListItem = {
-      key: object.key,
+      key: normalizedKey,
       name,
       size: isDir ? 0 : Number(object.size) || 0,
       isDir,
@@ -79,7 +83,7 @@ function collectPage(
       updated: uploaded,
       etag: fileEtag(object),
     };
-    itemsByKey.set(object.key, item);
+    itemsByKey.set(normalizedKey, item);
   }
 
   const prefixes = (listing as { delimitedPrefixes?: string[] })
@@ -92,8 +96,9 @@ function collectPage(
       const key = prefix.replace(/\/$/, "");
       if (itemsByKey.has(key)) {
         const existing = itemsByKey.get(key)!;
-        existing.isDir = true;
-        existing.size = 0;
+        if (existing.isDir) {
+          existing.size = 0;
+        }
       } else {
         itemsByKey.set(key, {
           key,

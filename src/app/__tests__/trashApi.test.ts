@@ -304,14 +304,12 @@ describe("trash restore", () => {
     );
     const body = (await response.json()) as Array<{ status: string }>;
     expect(body[0].status).toBe("restored");
-    const docs = await bucket.asBucket().head("docs");
-    expect(docs?.httpMetadata?.contentType).toBe("application/x-directory");
     expect(bucket.rawText("docs/sub/inner.txt")).toBe("I");
-    const sub = await bucket.asBucket().head("docs/sub");
-    expect(sub?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head("docs")).toBeNull();
+    expect(await bucket.asBucket().head("docs/sub")).toBeNull();
   });
 
-  test("restore of virtual directory recreates the collection marker", async () => {
+  test("restore of non-empty virtual directory does not create redundant 0B marker", async () => {
     const bucket = new InMemoryBucket();
     bucket.seed([{ key: "vdir/inner.txt", body: "I" }]);
     const [{ id }] = await softDeleteViaApi(bucket, ["vdir"]);
@@ -319,8 +317,7 @@ describe("trash restore", () => {
       makeContext(post("/api/trash?action=restore", { trashKeys: [id] }), makeEnv(bucket))
     );
     expect(((await response.json()) as Array<{ status: string }>)[0].status).toBe("restored");
-    const marker = await bucket.asBucket().head("vdir");
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head("vdir")).toBeNull();
     expect(bucket.rawText("vdir/inner.txt")).toBe("I");
   });
 

@@ -52,6 +52,7 @@ type ProppatchOperation = {
 
 type DavObject = {
   key: string;
+  sourceKey?: string;
   size: number;
   uploaded: Date;
   etag: string;

@@ -75,6 +75,7 @@ import {
   listDescendants,
   normalizeDirKey,
   normalizeFileKey,
+  pruneRedundantFolderMarkers,
   resolveAsDirectory,
   textResponse,
   sha256Bytes,
@@ -920,6 +921,9 @@ async function publishBookshelf(
   await recordSiteSource(env.BUCKET, slug, null);
   const html = renderBookshelfPage({ lang, title, files: published });
   await putGeneratedSiteIndex(env.BUCKET, prefix, html);
+  if (writtenCovers.length > 0) {
+    await pruneRedundantFolderMarkers(env.BUCKET, `${prefix}${writtenCovers[0]}`);
+  }
   const manifestFiles = [
     ...planned.map((file) => file.name),
     ...writtenCovers,

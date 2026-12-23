@@ -1,5 +1,5 @@
 import { Zip, ZipPassThrough } from "fflate";
-import { decodeRawPath } from "./_apikey";
+import { decodeRawPath, isCollectionObject } from "./_apikey";
 
 // 把选中键（文件或目录）打包为 zip 流。目录递归收齐后代，空目录写占位条目。
 // archive（会话 Basic + API Key）与 share（目录分享）共用；MCP zip 经 archive 同样走这里。
@@ -93,8 +93,7 @@ export async function buildZipStream(
     if (!key) continue;
 
     const head = await bucket.head(key);
-    const isExplicitDir =
-      head?.httpMetadata?.contentType === "application/x-directory";
+    const isExplicitDir = isCollectionObject(head);
 
     const descendants = await listAllObjects(bucket, `${key}/`);
     if (descendants.length === 0) {
@@ -113,14 +112,17 @@ export async function buildZipStream(
   }
 
   // 区分文件与目录占位：有子对象的是目录。同时覆盖未写
-  // application/x-directory content-type 的工具建出的目录。
+  // application/x-directory content-type（仅 resourcetype 或 S3 尾斜杠）的目录占位。
+  const normalizedAll = [...objectSet.keys()].map((k) => k.replace(/\/+$/, ""));
   for (const [key, object] of objectSet) {
-    const hasChildren = [...objectSet.keys()].some((candidate) =>
-      candidate.startsWith(`${key}/`)
+    const cleanKey = key.replace(/\/+$/, "");
+    if (!cleanKey) continue;
+    const hasChildren = normalizedAll.some((candidate) =>
+      candidate.startsWith(`${cleanKey}/`)
     );
     if (hasChildren) continue;
-    if (object.httpMetadata?.contentType === "application/x-directory") {
-      emptyDirNames.set(`${rel(key)}/`, object.uploaded);
+    if (isCollectionObject(object)) {
+      emptyDirNames.set(`${rel(cleanKey)}/`, object.uploaded);
     } else {
       fileKeys.add(key);
     }

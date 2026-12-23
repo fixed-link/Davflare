@@ -91,17 +91,18 @@ async function jsonOf(response: Response): Promise<any> {
 }
 
 describe("mkdir", () => {
-  test("JSON body 创建目录：201 + x-directory marker，嵌套父级补齐", async () => {
+  test("JSON body 创建目录：仅叶子空目录保留 marker，非空祖先不留同名 0B 对象（已有空父级也会被自动消解）", async () => {
     const bucket = new InMemoryBucket();
     await seedApiKey(bucket);
+    bucket.seedDir("a");
     const response = await call(mkdirOnPost, bucket, "/api/mkdir", { path: "a/b/newdir" });
     expect(response.status).toBe(201);
     expect(await jsonOf(response)).toEqual({ key: "a/b/newdir", created: true });
     const marker = await bucket.asBucket().head("a/b/newdir");
     expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
     expect(marker?.customMetadata?.resourcetype).toBe("<collection />");
-    expect(await bucket.asBucket().head("a")).not.toBeNull();
-    expect(await bucket.asBucket().head("a/b")).not.toBeNull();
+    expect(await bucket.asBucket().head("a")).toBeNull();
+    expect(await bucket.asBucket().head("a/b")).toBeNull();
   });
 
   test("X-File-Path 头与 query 参数也能指定路径", async () => {
@@ -347,20 +348,22 @@ describe("copy", () => {
 });
 
 describe("rename", () => {
-  test("文件重命名：旧键移除、目标父级 marker 自动补齐", async () => {
+  test("文件重命名：旧键移除、旧父目录变空时保活，目标父级不产生同名 0B 对象", async () => {
     const bucket = new InMemoryBucket();
     await seedApiKey(bucket);
-    bucket.seed([{ key: "a.txt", body: "AAA" }]);
+    bucket.seed([{ key: "src/a.txt", body: "AAA" }]);
     const response = await call(renameOnPost, bucket, "/api/rename", {
-      from: "a.txt",
+      from: "src/a.txt",
       to: "nested/dir/b.txt",
     });
     expect(response.status).toBe(200);
-    expect(await jsonOf(response)).toEqual({ from: "a.txt", to: "nested/dir/b.txt" });
-    expect(bucket.has("a.txt")).toBe(false);
+    expect(await jsonOf(response)).toEqual({ from: "src/a.txt", to: "nested/dir/b.txt" });
+    expect(bucket.has("src/a.txt")).toBe(false);
+    expect((await bucket.asBucket().head("src"))?.httpMetadata?.contentType).toBe(
+      "application/x-directory"
+    );
     expect(bucket.rawText("nested/dir/b.txt")).toBe("AAA");
-    const dir = await bucket.asBucket().head("nested/dir");
-    expect(dir?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head("nested/dir")).toBeNull();
   });
 
   test("目标已存在：默认 409；overwrite 覆盖；目标是目录 409", async () => {
@@ -403,7 +406,7 @@ describe("rename", () => {
     expect(response.status).toBe(409);
   });
 
-  test("目录整体移动：后代 + marker 迁移，kind=directory", async () => {
+  test("目录整体移动：后代迁移且非空目录不留冗余 0B marker，kind=directory", async () => {
     const bucket = new InMemoryBucket();
     await seedApiKey(bucket);
     bucket.seedDir("docs");
@@ -426,24 +429,31 @@ describe("rename", () => {
     expect(bucket.has("docs/a.txt")).toBe(false);
     expect(bucket.rawText("archived/a.txt")).toBe("A");
     expect(bucket.rawText("archived/sub/b.txt")).toBe("B");
-    const marker = await bucket.asBucket().head("archived");
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
-    const sub = await bucket.asBucket().head("archived/sub");
-    expect(sub?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head("archived")).toBeNull();
+    expect(await bucket.asBucket().head("archived/sub")).toBeNull();
   });
 
-  test("虚拟目录（无 marker）移动后在目标补 marker", async () => {
+  test("虚拟目录（无 marker）移动后不伪造同名 0B marker；空目录移动保留 marker", async () => {
     const bucket = new InMemoryBucket();
     await seedApiKey(bucket);
     bucket.seed([{ key: "vdir/inner.txt", body: "I" }]);
+    bucket.seedDir("emptydir");
     const response = await call(renameOnPost, bucket, "/api/rename", {
       from: "vdir",
       to: "vdir2",
     });
     expect(response.status).toBe(200);
-    const marker = await bucket.asBucket().head("vdir2");
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head("vdir2")).toBeNull();
     expect(bucket.rawText("vdir2/inner.txt")).toBe("I");
+
+    const emptyRes = await call(renameOnPost, bucket, "/api/rename", {
+      from: "emptydir",
+      to: "emptydir2",
+    });
+    expect(emptyRes.status).toBe(200);
+    expect(
+      (await bucket.asBucket().head("emptydir2"))?.httpMetadata?.contentType
+    ).toBe("application/x-directory");
   });
 
   test("目录移动拒绝：overwrite / 目标是自身子路径 / 目标已存在", async () => {
@@ -557,8 +567,7 @@ describe("backup", () => {
     expect(body.to).toBe(`docs.conflict-${BACKUP_STAMP}`);
     expect(bucket.has("docs")).toBe(false);
     expect(bucket.rawText(`${body.to}/a.txt`)).toBe("A");
-    const marker = await bucket.asBucket().head(body.to);
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head(body.to)).toBeNull();
   });
 
   test("目录备份名冲突超过序号上限时回退时间戳", async () => {
@@ -599,5 +608,70 @@ describe("backup", () => {
       path: "_$flaredrive$/apikeys/k.json",
     });
     expect(internal.status).toBe(400);
+  });
+
+  test("安全加固：并发删除竞态不误删空目录占位、非0B尾斜杠不被误删、站点生成与目录发布无0B残留或自计子目录", async () => {
+    const {
+      deleteTrailingSlashMarker,
+      isCollectionObject,
+      moveDirectory,
+      pruneRedundantFolderMarkers,
+    } = await import("../../../functions/api/_apikey");
+    const { putGeneratedSiteIndex } = await import("../../../functions/siteIndex");
+    const { planDirPublish } = await import("../../../functions/sitePublish");
+
+    const bucket = new InMemoryBucket();
+    const r2 = bucket.asBucket();
+
+    // 1) 并发竞态：子对象在 prune 执行前已被并发删空 → 保留主目录占位 race，仅去重 race/
+    bucket.seed([
+      {
+        key: "race",
+        body: "",
+        httpMetadata: { contentType: "application/x-directory" },
+        customMetadata: { resourcetype: "<collection />" },
+      },
+      { key: "race/", body: "" },
+    ]);
+    await pruneRedundantFolderMarkers(r2, "race/already-deleted.txt");
+    expect(await r2.head("race")).not.toBeNull();
+    expect(await r2.head("race/")).toBeNull();
+
+    // 2) 非 0B 的尾斜杠对象不是目录占位，deleteTrailingSlashMarker 绝不误删
+    bucket.seed([{ key: "payload/", body: "bytes", contentType: "application/octet-stream" }]);
+    expect(isCollectionObject(await r2.head("payload/"))).toBe(false);
+    await deleteTrailingSlashMarker(r2, "payload");
+    expect(bucket.rawText("payload/")).toBe("bytes");
+
+    // 3) moveDirectory 支持仅含 S3 尾斜杠标记且带自定义属性的空目录迁移
+    bucket.seed([
+      {
+        key: "s3custom/",
+        body: "",
+        customMetadata: { resourcetype: "<collection />", customTag: "keep" },
+      },
+    ]);
+    expect(await moveDirectory(r2, "s3custom", "s3moved")).toBeNull();
+    expect(await r2.head("s3custom/")).toBeNull();
+    expect((await r2.head("s3moved"))?.customMetadata?.customTag).toBe("keep");
+
+    // 4) putGeneratedSiteIndex 将用户旧 index.html 移入回收站后，不留同名 0B sites/blog 占位
+    bucket.seed([{ key: "sites/blog/index.html", body: "<h1>user</h1>", contentType: "text/html" }]);
+    await putGeneratedSiteIndex(r2, "sites/blog/", "<h1>generated</h1>");
+    expect(await r2.head("sites/blog")).toBeNull();
+    expect(bucket.rawText("sites/blog/index.html")).toBe("<h1>generated</h1>");
+
+    // 5) planDirPublish 遇到源目录自身的 S3 尾斜杠标记 mydir/ 时不将其误计入 subdirs
+    bucket.seed([
+      { key: "mydir/", body: "" },
+      { key: "mydir/file.txt", body: "hi" },
+      { key: "mydir/sub/", body: "" },
+    ]);
+    const planRes = await planDirPublish(r2, "dirsite", { source: "mydir" });
+    expect(planRes.status).toBe(200);
+    const savedPlan = JSON.parse(
+      bucket.rawText("_$flaredrive$/site-publish/dirsite.json")!
+    );
+    expect(savedPlan.subdirs).toBe(1);
   });
 });

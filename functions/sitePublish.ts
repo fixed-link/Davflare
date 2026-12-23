@@ -14,6 +14,7 @@ import {
   isInternalKey,
   jsonResponse,
   normalizeDirKey,
+  pruneRedundantFolderMarkers,
   textResponse,
 } from "./api/_apikey";
 import { SITES_PREFIX, normalizeSitesHost, recordSiteSource } from "./_sites";
@@ -270,7 +271,10 @@ export async function planDirPublish(
     for (const object of listing.objects) {
       sawAnything = true;
       if (isCollectionObject(object)) {
-        subdirs.add(object.key);
+        const dirKey = object.key.replace(/\/+$/, "");
+        if (dirKey !== source && isDirectChildKey(source, dirKey)) {
+          subdirs.add(dirKey);
+        }
         continue;
       }
       if (!isDirectChildKey(source, object.key)) continue;
@@ -425,6 +429,9 @@ export async function copySiteBatch(
     const httpMetadata =
       plan.kind === "docs" && ext ? { contentType: RASTER_MIME[ext] } : object.httpMetadata;
     await bucket.put(`${prefix}${item.to}`, object.body, { httpMetadata });
+    if (item.to.includes("/")) {
+      await pruneRedundantFolderMarkers(bucket, `${prefix}${item.to}`);
+    }
     doneBytes = doneBytes - previous + object.size;
     plan.done[item.to] = object.size;
   }

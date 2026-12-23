@@ -6,6 +6,7 @@ import {
   isInternalKey,
   isTruthyParam,
   jsonResponse,
+  pruneRedundantFolderMarkers,
   textResponse,
   touchLastUsed,
 } from "./_apikey";
@@ -92,22 +93,6 @@ async function listTakenNames(bucket: R2Bucket, folder: string) {
     cursor = listing.cursor;
   } while (true);
   return taken;
-}
-
-async function ensureFolders(bucket: R2Bucket, folder: string) {
-  if (!folder) return;
-  const parts = folder.replace(/\/$/, "").split("/").filter(Boolean);
-  let current = "";
-  for (const part of parts) {
-    current = current ? `${current}/${part}` : part;
-    const head = await bucket.head(current);
-    if (head === null) {
-      await bucket.put(current, new Uint8Array(), {
-        httpMetadata: { contentType: "application/x-directory" },
-        customMetadata: { resourcetype: "<collection />" },
-      });
-    }
-  }
 }
 
 async function readUpload(
@@ -197,8 +182,6 @@ export const onRequestPost: PagesFunction<UploadEnv> = async (context) => {
   if (url.searchParams.has("uploads")) {
     const key = multipartFileKey(url.searchParams.get("path"));
     if (key instanceof Response) return key;
-    const slash = key.lastIndexOf("/");
-    if (slash > 0) await ensureFolders(env.BUCKET, key.slice(0, slash + 1));
     const contentType = request.headers.get("Content-Type") || "";
     const multipart = await env.BUCKET.createMultipartUpload(key, {
       httpMetadata: {
@@ -254,6 +237,7 @@ export const onRequestPost: PagesFunction<UploadEnv> = async (context) => {
     try {
       const multipart = env.BUCKET.resumeMultipartUpload(key, completeUploadId);
       const object = await multipart.complete(parts);
+      await pruneRedundantFolderMarkers(env.BUCKET, key);
       await touchLastUsed(env.BUCKET, auth);
       return jsonResponse({
         key: object.key,
@@ -274,7 +258,6 @@ export const onRequestPost: PagesFunction<UploadEnv> = async (context) => {
 
   const overwrite = isTruthyParam(url.searchParams.get("overwrite"));
 
-  await ensureFolders(env.BUCKET, folder);
   let fileName = upload.name;
   let overwritten = false;
   if (overwrite) {
@@ -304,6 +287,7 @@ export const onRequestPost: PagesFunction<UploadEnv> = async (context) => {
   await env.BUCKET.put(key, upload.body, {
     httpMetadata: { contentType: upload.contentType },
   });
+  await pruneRedundantFolderMarkers(env.BUCKET, key);
   await touchLastUsed(env.BUCKET, auth);
 
   return jsonResponse(

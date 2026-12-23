@@ -128,7 +128,34 @@ it("keeps a preimage on overwrite and again on restore", async () => {
   await bucket.put("a", "", { httpMetadata: { contentType: "application/x-directory" } });
   await expect(restore("a")).rejects.toThrow(/folder/);
   await bucket.delete("a");
+  // 前缀虚拟目录（无 0B 占位对象但有子文件）同样禁止被历史文件版本覆盖
+  await bucket.put("a/child.txt", "nested");
+  await expect(restore("a")).rejects.toThrow(/folder/);
+  await bucket.delete("a/child.txt");
   await expect(snapshot(env.BUCKET, env.HISTORY, file)).rejects.toThrow(/changed/);
+
+  // 恢复子路径历史版本时自动清理变空父目录留下的 0B 冗余占位
+  raw.seed([{ key: "folder/item.txt", body: "v1", contentType: "text/plain" }]);
+  const nestedCtx = context("history?key=folder%2Fitem.txt");
+  const { bucket: nestedQuota } = withStorageQuota(
+    env.BUCKET,
+    nestedCtx.request,
+    undefined,
+    env.HISTORY
+  );
+  await nestedQuota.put("folder/item.txt", "v2");
+  const nestedVersions = ((await (await history(nestedCtx)).json()) as any).versions;
+  await nestedQuota.delete("folder/item.txt");
+  await env.BUCKET.put("folder", "", {
+    httpMetadata: { contentType: "application/x-directory" },
+    customMetadata: { resourcetype: "<collection />" },
+  });
+  const nestedRestore = await history(
+    context("history?key=folder%2Fitem.txt&id=" + nestedVersions[0].id, "POST")
+  );
+  expect(nestedRestore.status).toBe(200);
+  expect(await env.BUCKET.head("folder")).toBeNull();
+  expect(await (await env.BUCKET.get("folder/item.txt"))!.text()).toBe("v1");
 });
 it("scans only eligible user text and restores archived images", async () => {
   const { raw, context, env } = setup();
@@ -158,4 +185,20 @@ it("rejects DELETE if a literal URL fragment reaches the handler", async () => {
     headers: { Authorization: auth },
   });
   expect((await webdav(makeContext(request, env))).status).toBe(400);
+});
+
+it("catalog normalizes and deduplicates S3 trailing-slash and collection markers without 0B duplicate files", async () => {
+  const { raw, context } = setup();
+  raw.seed([
+    { key: "docs", body: "", contentType: "application/x-directory" },
+    { key: "docs/", body: "", contentType: "application/octet-stream" },
+    { key: "s3dir/", body: "", contentType: "application/octet-stream" },
+  ]);
+  const page = (await (await catalog(context("catalog"))).json()) as {
+    items: Array<{ key: string; name: string; isDir: boolean; size: number; etag: string }>;
+  };
+  expect(page.items).toEqual([
+    expect.objectContaining({ key: "docs", name: "docs", isDir: true, size: 0, etag: "" }),
+    expect.objectContaining({ key: "s3dir", name: "s3dir", isDir: true, size: 0, etag: "" }),
+  ]);
 });

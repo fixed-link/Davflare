@@ -272,6 +272,36 @@ describe("search", () => {
     const response = await search(bucket, "/api/search?q=zzz");
     expect(await response.json()).toEqual({ items: [], hasMore: false, nextCursor: undefined });
   });
+  test("search 将 resourcetype 与 S3 尾斜杠目录标记统一归一化去重为目录，绝不产生同名 0B 文件", async () => {
+    const bucket = new InMemoryBucket();
+    bucket.seed([
+      { key: "folder", body: "", customMetadata: { resourcetype: "<collection />" } },
+      { key: "folder/", body: "", contentType: "application/octet-stream" },
+      { key: "s3only/", body: "", contentType: "application/octet-stream" },
+    ]);
+    const res = await search(bucket, "/api/search?q=o");
+    const body = (await res.json()) as {
+      items: Array<{ key: string; isDir: boolean; size: number; contentType: string }>;
+    };
+    expect(body.items).toEqual([
+      {
+        key: "folder",
+        isDir: true,
+        size: 0,
+        uploaded: expect.any(String),
+        contentType: "application/x-directory",
+        thumbnail: "",
+      },
+      {
+        key: "s3only",
+        isDir: true,
+        size: 0,
+        uploaded: expect.any(String),
+        contentType: "application/x-directory",
+        thumbnail: "",
+      },
+    ]);
+  });
 });
 
 describe("counts", () => {
@@ -299,20 +329,22 @@ describe("counts", () => {
     expect((await countsOnPost(makeContext(bad, makeEnv(bucket)))).status).toBe(400);
   });
 
-  test("统计直接子项：对象（含目录标记）+ 分隔前缀，内部键排除", async () => {
+  test("统计直接子项：对象（含目录标记/S3 尾斜杠标记）+ 分隔前缀按名字去重，内部键排除", async () => {
     const bucket = new InMemoryBucket();
     bucket.seedDir("docs");
+    bucket.seedDir("docs/sub");
     bucket.seed([
+      { key: "docs/", body: "" },
       { key: "docs/a.txt", body: "A" },
       { key: "docs/b.txt", body: "B" },
+      { key: "docs/sub/", body: "" },
       { key: "docs/sub/inner.txt", body: "I" },
       { key: "docs/_$flaredrive$/hidden", body: "H" },
     ]);
     const response = await postCounts(bucket, { paths: ["docs", "ghost"] });
     expect(response.status).toBe(200);
     const body = (await response.json()) as { counts: Record<string, number> };
-    // a.txt + b.txt + docs/sub/ 分隔前缀（sub 无 marker，虚拟目录）= 3；
-    // 内部前缀对象与前缀都排除；ghost 目录不存在计 0
+    // a.txt + b.txt + sub（即使同时存在 docs/sub、docs/sub/ 与子对象也只计 1 次）= 3
     expect(body.counts).toEqual({ docs: 3, ghost: 0 });
   });
 

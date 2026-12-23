@@ -1,6 +1,11 @@
 import { versionPrefix } from "../_history";
 import { withStorageQuota } from "../_storage";
-import { isInternalKey, verifyBasicAuth, jsonResponse } from "./_apikey";
+import {
+  isInternalKey,
+  pruneRedundantFolderMarkers,
+  verifyBasicAuth,
+  jsonResponse,
+} from "./_apikey";
 
 interface Env {
   BUCKET: R2Bucket;
@@ -48,5 +53,6 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     httpMetadata: source.httpMetadata,
     customMetadata: source.customMetadata,
   });
+  await pruneRedundantFolderMarkers(bucket, key);
   return jsonResponse({ restored: true });
 };

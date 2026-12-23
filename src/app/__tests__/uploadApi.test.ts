@@ -146,9 +146,8 @@ describe("single-shot upload (POST /api/upload)", () => {
     expect(bucket.rawText("docs/notes.txt")).toBe("file-content");
     const stored = await bucket.asBucket().head("docs/notes.txt");
     expect(stored?.httpMetadata?.contentType).toBe("text/plain");
-    // 上传过程自动补齐目录 marker
-    const marker = await bucket.asBucket().head("docs");
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
+    // 非空目录仅以前缀存在，不留同名 0B 目录对象
+    expect(await bucket.asBucket().head("docs")).toBeNull();
     // lastUsed 写回 API key 记录
     const record = bucket.rawJson<{ lastUsedAt?: string }>(`${KEYS_PREFIX}testrecord.json`);
     expect(typeof record?.lastUsedAt).toBe("string");
@@ -339,7 +338,7 @@ describe("single-shot upload (POST /api/upload)", () => {
 });
 
 describe("multipart upload (uploads / part / complete / abort)", () => {
-  test("POST ?uploads creates the upload and folder markers", async () => {
+  test("POST ?uploads creates the upload without leaving redundant 0B folder markers", async () => {
     const bucket = newBucket();
     await seedApiKey(bucket);
     const response = await onRequestPost(
@@ -352,8 +351,7 @@ describe("multipart upload (uploads / part / complete / abort)", () => {
     const body = (await response.json()) as { key: string; uploadId: string };
     expect(body.key).toBe("docs/big.bin");
     expect(typeof body.uploadId).toBe("string");
-    const marker = await bucket.asBucket().head("docs");
-    expect(marker?.httpMetadata?.contentType).toBe("application/x-directory");
+    expect(await bucket.asBucket().head("docs")).toBeNull();
   });
 
   test("POST ?uploads validates path (traversal / internal / empty)", async () => {

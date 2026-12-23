@@ -133,7 +133,10 @@ function isCollectionObject(object: R2Object | DavObject | null | undefined): bo
   return (
     object.customMetadata?.resourcetype === "<collection />" ||
     object.httpMetadata?.contentType === "application/x-directory" ||
-    (object as DavObject).isCollection === true
+    (object as DavObject).isCollection === true ||
+    (typeof object.key === "string" &&
+      object.key.endsWith("/") &&
+      (object.size ?? 0) === 0)
   );
 }
 
@@ -277,19 +280,31 @@ async function* listAll(
     });
 
     const entries = new Map<string, DavObject>();
+    const effectivePrefix = prefix ?? "";
 
     for (const object of r2Objects.objects) {
       if (object.key.startsWith(INTERNAL_PREFIX)) {
         continue;
       }
-      entries.set(object.key, {
+      const isDir = isCollectionObject(object);
+      const normalizedKey = isDir ? object.key.replace(/\/+$/, "") : object.key;
+      if (!normalizedKey || `${normalizedKey}/` === effectivePrefix) {
+        continue;
+      }
+      const existing = entries.get(normalizedKey);
+      if (existing) {
+        continue;
+      }
+      entries.set(normalizedKey, {
         ...object,
-        isCollection: isCollectionObject(object),
+        key: normalizedKey,
+        sourceKey: object.key,
+        size: isDir ? 0 : object.size,
+        isCollection: isDir,
       });
     }
 
     if (isRecursive) {
-      const effectivePrefix = prefix ?? "";
       for (const key of [...entries.keys()]) {
         if (!key || !key.startsWith(effectivePrefix)) {
           continue;
@@ -299,9 +314,7 @@ async function* listAll(
         for (let index = 1; index < parts.length; index++) {
           const ancestor = effectivePrefix + parts.slice(0, index).join("/");
           const existing = entries.get(ancestor);
-          if (existing) {
-            existing.isCollection = true;
-          } else {
+          if (!existing) {
             entries.set(ancestor, {
               key: ancestor,
               isCollection: true,
@@ -320,9 +333,7 @@ async function* listAll(
         }
         const key = directory.endsWith("/") ? directory.slice(0, -1) : directory;
         const existing = entries.get(key);
-        if (existing) {
-          existing.isCollection = true;
-        } else {
+        if (!existing) {
           entries.set(key, {
             key,
             isCollection: true,

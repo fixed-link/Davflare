@@ -1,8 +1,11 @@
 import { storageBucket, storageContext } from "../_storage";
 import {
-  ensureFolderMarkers,
+  canPruneFolderMarker,
   isInternalKey,
+  isPrefixOnlyFolder,
   isSessionOrKeyAuthorized,
+  preserveEmptyParentFolder,
+  pruneRedundantFolderMarkers,
   sha256Hex,
   textResponse,
 } from "./_apikey";
@@ -281,6 +284,7 @@ async function softDeleteKey(bucket: R2Bucket, key: string) {
   for (const item of items) {
     await bucket.delete(item.source);
   }
+  await preserveEmptyParentFolder(bucket, key);
 
   await bucket.put(
     `${TRASH_PREFIX}${id}.json`,
@@ -359,7 +363,10 @@ async function handleRestore(request: Request, env: TrashEnv) {
       continue;
     }
 
-    if (await env.BUCKET.head(metadata.originalKey)) {
+    if (
+      (await env.BUCKET.head(metadata.originalKey)) ||
+      (await isPrefixOnlyFolder(env.BUCKET, metadata.originalKey))
+    ) {
       results.push({
         trashKey,
         status: "conflict",
@@ -368,32 +375,44 @@ async function handleRestore(request: Request, env: TrashEnv) {
       continue;
     }
 
+    const allRestoreSources = metadata.items.map((entry) =>
+      entry.source.replace(/\/+$/, "")
+    );
+    const restoredSources: string[] = [];
     for (const item of metadata.items) {
       const source = await env.BUCKET.get(item.target);
       if (source === null) continue;
+      const normSource = item.source.replace(/\/+$/, "");
+      const hasDescendant = allRestoreSources.some((k) =>
+        k.startsWith(`${normSource}/`)
+      );
+      if (hasDescendant && canPruneFolderMarker(source)) {
+        await env.BUCKET.delete(item.target);
+        continue;
+      }
       await env.BUCKET.put(item.source, source.body, {
         httpMetadata: source.httpMetadata,
         customMetadata: source.customMetadata,
       });
+      restoredSources.push(item.source);
       await env.BUCKET.delete(item.target);
     }
     await env.BUCKET.delete(metadataKey);
 
-    // 还原目录内容后，父级目录 marker 可能已随其他删除动作消失，逐级补建；
-    // 虚拟目录本身没有可还原的 marker，也要补上。
     const originalKey = metadata.originalKey;
-    const parent = originalKey.includes("/")
-      ? originalKey.slice(0, originalKey.lastIndexOf("/"))
-      : "";
-    if (parent) await ensureFolderMarkers(env.BUCKET, parent);
     if (
       metadata.virtualDir &&
+      restoredSources.length === 0 &&
       (await env.BUCKET.head(originalKey)) === null
     ) {
       await env.BUCKET.put(originalKey, new Uint8Array(), {
         httpMetadata: { contentType: "application/x-directory" },
         customMetadata: { resourcetype: "<collection />" },
       });
+      restoredSources.push(originalKey);
+    }
+    for (const restoredKey of restoredSources) {
+      await pruneRedundantFolderMarkers(env.BUCKET, restoredKey);
     }
     results.push({ trashKey, status: "restored" });
   }

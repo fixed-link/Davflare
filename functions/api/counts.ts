@@ -15,32 +15,35 @@ interface CountsEnv {
 
 const MAX_COUNT_PATHS = 100;
 
-// 统计目录的直接子项数：objects（含目录标记）+ delimitedPrefixes（虚拟目录），
-// 与 PROPFIND Depth-1 的子项语义一致（不含目录自身），内部前缀排除。
+// 统计目录的直接子项数：objects（含目录标记）+ delimitedPrefixes（虚拟目录）按子项名去重，
+// 与 PROPFIND Depth-1 的子项语义一致（不含目录自身及 S3 尾斜杠自标记），内部前缀排除。
 async function countDirectChildren(
   bucket: R2Bucket,
   key: string
 ): Promise<number> {
-  let count = 0;
+  const prefix = `${key}/`;
+  const seen = new Set<string>();
   let cursor: string | undefined;
   do {
     const listing = await bucket.list({
-      prefix: `${key}/`,
+      prefix,
       delimiter: "/",
       cursor,
     });
     for (const object of listing.objects) {
       if (isInternalKey(object.key)) continue;
-      count += 1;
+      const rel = object.key.slice(prefix.length).replace(/\/+$/, "");
+      if (rel && !rel.includes("/")) seen.add(rel);
     }
-    for (const prefix of listing.delimitedPrefixes) {
-      if (isInternalKey(prefix)) continue;
-      count += 1;
+    for (const subPrefix of listing.delimitedPrefixes) {
+      if (isInternalKey(subPrefix)) continue;
+      const rel = subPrefix.slice(prefix.length).replace(/\/+$/, "");
+      if (rel) seen.add(rel);
     }
     if (!listing.truncated) break;
     cursor = listing.cursor;
   } while (true);
-  return count;
+  return seen.size;
 }
 
 /**

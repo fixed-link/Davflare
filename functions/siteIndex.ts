@@ -10,7 +10,7 @@
  * 只处理首页这一个路径：其它生成文件是网盘文件的副本或可重新生成的页面，逐个软删除也会超出
  * 单次请求的子请求预算。旧版本生成、还没有标记的首页会在下一次重新发布时进一次回收站（无害）。
  */
-import { isCollectionObject } from "./api/_apikey";
+import { isCollectionObject, pruneRedundantFolderMarkers } from "./api/_apikey";
 import { softDeleteKeys } from "./api/trash";
 
 export const SITE_GENERATED_META_KEY = "davflareGenerated";
@@ -46,10 +46,12 @@ export async function putGeneratedSiteIndex(
   html: string
 ): Promise<void> {
   await trashUserSiteIndex(bucket, prefix);
-  await bucket.put(siteIndexKey(prefix), html, {
+  const indexKey = siteIndexKey(prefix);
+  await bucket.put(indexKey, html, {
     httpMetadata: { contentType: "text/html; charset=utf-8" },
     customMetadata: { ...GENERATED_META },
   });
+  await pruneRedundantFolderMarkers(bucket, indexKey);
 }
 
 /** 按清单删除一批站点文件：首页走回收站兜底，其余直接删 */

@@ -1,5 +1,6 @@
 import { storageContext } from "../_storage";
 import {
+  isCollectionObject,
   isSessionOrKeyAuthorized,
   textResponse,
 } from "./_apikey";
@@ -52,6 +53,7 @@ export const onRequestGet: PagesFunction<SearchEnv> = async (context) => {
   // 文档站图片兜底用它，常见文件名的子串命中不会把真正的结果挤出 limit（#147）。
   const exactName = url.searchParams.get("match") === "name";
   const items: Array<Record<string, unknown>> = [];
+  const seenKeys = new Set<string>();
   let cursor: string | undefined = url.searchParams.get("cursor") || undefined;
   let nextCursor: string | undefined;
   let hasMore = false;
@@ -73,17 +75,24 @@ export const onRequestGet: PagesFunction<SearchEnv> = async (context) => {
 
     for (const object of listing.objects) {
       if (object.key.startsWith("_$flaredrive$/")) continue;
-      const keyLower = object.key.toLowerCase();
+      const isDir = isCollectionObject(object);
+      const normalizedKey = isDir ? object.key.replace(/\/+$/, "") : object.key;
+      if (!normalizedKey || seenKeys.has(normalizedKey)) continue;
+      const keyLower = normalizedKey.toLowerCase();
       if (exactName) {
         if (keyLower.slice(keyLower.lastIndexOf("/") + 1) !== lower) continue;
       } else if (!keyLower.includes(lower)) continue;
 
+      seenKeys.add(normalizedKey);
       items.push({
-        key: object.key,
-        size: object.size,
+        key: normalizedKey,
+        isDir,
+        size: isDir ? 0 : object.size,
         uploaded: object.uploaded.toISOString(),
-        contentType: object.httpMetadata?.contentType || "",
-        thumbnail: object.customMetadata?.thumbnail || "",
+        contentType: isDir
+          ? "application/x-directory"
+          : object.httpMetadata?.contentType || "",
+        thumbnail: isDir ? "" : object.customMetadata?.thumbnail || "",
       });
     }
 
